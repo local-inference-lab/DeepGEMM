@@ -99,6 +99,15 @@ public:
         return tc_util == 0 ? 100 : tc_util;
     }
 
+    void set_pdl(const bool& new_enable_pdl) {
+        jit->default_launch_options.enable_pdl = new_enable_pdl;
+        set_jit_pdl_compiler_flag(jit.get(), new_enable_pdl);
+    }
+
+    bool get_pdl() {
+        return jit->default_launch_options.enable_pdl.value_or(true);
+    }
+
 };
 
 inline auto runtime = deep_jit::LazyInit<Runtime>([](){ return std::make_shared<Runtime>(); });

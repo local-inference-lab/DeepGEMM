@@ -225,6 +225,7 @@ static void mega_mhc(const torch::Tensor& x,
     const auto num_m_blocks = mhc_layout::Workspace<>::get_num_m_blocks(static_cast<uint32_t>(num_tokens));
     const auto num_splits = get_num_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms));
     const auto num_mhc_scratch_bytes = mhc_layout::Workspace<>::get_num_scratch_bytes(num_m_blocks, num_splits);
+    const auto grid_num_sms = cute::min(num_sms, static_cast<int>(num_m_blocks * num_splits));
 
     const bool needs_bf16_scratch = not y_bf16.has_value() and is_shifted;
     const auto num_bf16_scratch_bytes = needs_bf16_scratch ? static_cast<int64_t>(num_tokens) * hidden * x.element_size() : 0;
@@ -248,7 +249,7 @@ static void mega_mhc(const torch::Tensor& x,
         new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
         y_bf16_storage, y_bf16.has_value(), scratch, split_barriers,
         y_fp8, y_primary_sf, y_shared_sf,
-        shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, num_sms);
+        shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, grid_num_sms);
 }
 
 static void register_apis(pybind11::module_& m) {
