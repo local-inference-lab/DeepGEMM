@@ -17,7 +17,7 @@ inline constexpr uint32_t kNumKVTokensPerTMA = 128;
 inline constexpr uint32_t kBlockQ = 2;
 
 CUTLASS_HOST_DEVICE constexpr uint32_t get_num_threads(const uint32_t num_math_warpgroups) {
-    return (num_math_warpgroups + 1 + num_math_warpgroups / 4) * 128;
+    return (num_math_warpgroups + 1 + math::constexpr_ceil_div(num_math_warpgroups, 4u)) * 128;
 }
 
 struct alignas(16) MetadataHeader {

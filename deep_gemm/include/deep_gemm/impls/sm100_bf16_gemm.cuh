@@ -168,6 +168,14 @@ sm100_bf16_gemm_impl(int* grouped_layout,
 
     // Dispatch warps into different roles
     if (warp_idx == 0 and cute::elect_one_sync()) {
+        // Stream large single-use weight matrices (> 64 MiB) with EVICT_FIRST and keep reused activations in L2
+        // when the entire M dimension fits in one M block (for example decode lm_head under kSwapAB).
+        const bool stream_weights_evict_first =
+            kGemmType == GemmType::Normal and shape_m <= BLOCK_M and
+            static_cast<uint64_t>(shape_n) * shape_k * sizeof(cutlass::bfloat16_t) > (64ull << 20);
+        constexpr uint64_t kCacheHintALast = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_LAST);
+        constexpr uint64_t kCacheHintBFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
+
         // TMA load warp
         // Persistently schedule over blocks
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
@@ -206,18 +214,33 @@ sm100_bf16_gemm_impl(int* grouped_layout,
                 // Issue TMAs
                 constexpr bool kIsBatchedMM = (kGemmType == GemmType::Batched);
                 const uint32_t batch_idx = (kIsBatchedMM ? scheduler.current_group_idx : 0);
-                if constexpr (kMajorA == cute::UMMA::Major::K)
-                    tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, cutlass::bfloat16_t, kIsBatchedMM>(
-                        &tensor_map_a, &smem.full_barriers[stage_idx], smem.a[stage_idx], k_a_idx, m_idx, kNumMulticast, batch_idx);
-                if constexpr (kMajorA == cute::UMMA::Major::MN)
-                    tma::copy<LOAD_BLOCK_M, BLOCK_K, kSwizzleAMode, cutlass::bfloat16_t, kIsBatchedMM>(
-                        &tensor_map_a, &smem.full_barriers[stage_idx], smem.a[stage_idx], m_idx, k_a_idx, kNumMulticast, batch_idx);
-                if constexpr (kMajorB == cute::UMMA::Major::K)
-                    tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, cutlass::bfloat16_t, kIsBatchedMM>(
-                        &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], k_b_idx, n_idx, kNumMulticast, batch_idx);
-                if constexpr (kMajorB == cute::UMMA::Major::MN)
-                    tma::copy<LOAD_BLOCK_N, BLOCK_K, kSwizzleBMode, cutlass::bfloat16_t, kIsBatchedMM>(
-                        &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], n_idx, k_b_idx, kNumMulticast, batch_idx);
+                if (stream_weights_evict_first) {
+                    if constexpr (kMajorA == cute::UMMA::Major::K)
+                        tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, cutlass::bfloat16_t, kIsBatchedMM, kCacheHintALast>(
+                            &tensor_map_a, &smem.full_barriers[stage_idx], smem.a[stage_idx], k_a_idx, m_idx, kNumMulticast, batch_idx);
+                    if constexpr (kMajorA == cute::UMMA::Major::MN)
+                        tma::copy<LOAD_BLOCK_M, BLOCK_K, kSwizzleAMode, cutlass::bfloat16_t, kIsBatchedMM, kCacheHintALast>(
+                            &tensor_map_a, &smem.full_barriers[stage_idx], smem.a[stage_idx], m_idx, k_a_idx, kNumMulticast, batch_idx);
+                    if constexpr (kMajorB == cute::UMMA::Major::K)
+                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, cutlass::bfloat16_t, kIsBatchedMM, kCacheHintBFirst>(
+                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], k_b_idx, n_idx, kNumMulticast, batch_idx);
+                    if constexpr (kMajorB == cute::UMMA::Major::MN)
+                        tma::copy<LOAD_BLOCK_N, BLOCK_K, kSwizzleBMode, cutlass::bfloat16_t, kIsBatchedMM, kCacheHintBFirst>(
+                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], n_idx, k_b_idx, kNumMulticast, batch_idx);
+                } else {
+                    if constexpr (kMajorA == cute::UMMA::Major::K)
+                        tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, cutlass::bfloat16_t, kIsBatchedMM>(
+                            &tensor_map_a, &smem.full_barriers[stage_idx], smem.a[stage_idx], k_a_idx, m_idx, kNumMulticast, batch_idx);
+                    if constexpr (kMajorA == cute::UMMA::Major::MN)
+                        tma::copy<LOAD_BLOCK_M, BLOCK_K, kSwizzleAMode, cutlass::bfloat16_t, kIsBatchedMM>(
+                            &tensor_map_a, &smem.full_barriers[stage_idx], smem.a[stage_idx], m_idx, k_a_idx, kNumMulticast, batch_idx);
+                    if constexpr (kMajorB == cute::UMMA::Major::K)
+                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, cutlass::bfloat16_t, kIsBatchedMM>(
+                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], k_b_idx, n_idx, kNumMulticast, batch_idx);
+                    if constexpr (kMajorB == cute::UMMA::Major::MN)
+                        tma::copy<LOAD_BLOCK_N, BLOCK_K, kSwizzleBMode, cutlass::bfloat16_t, kIsBatchedMM>(
+                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], n_idx, k_b_idx, kNumMulticast, batch_idx);
+                }
 
                 // Arrive at full barriers
                 constexpr uint32_t kNumArrivalBytes = sizeof(smem.a[0]) + sizeof(smem.b[0]);
@@ -410,18 +433,23 @@ sm100_bf16_gemm_impl(int* grouped_layout,
                  tensor_map_cd);
             }
         }
+
+        // Wait for all TMA output stores and finalize the epilogue before signaling PDL dependents.
+        if (epilogue_warp_idx == 0 and cute::elect_one_sync())
+            cute::tma_store_wait<0>();
+        epilogue_operator.finalize();
     }
 
     // TODO: Remove redundant synchronization
     kNumMulticast > 1 ? comm::cluster_sync_with_relaxed_arrive() : __syncthreads();
 
+    // Signal dependent kernels after all global output stores complete, overlapping TMEM free and CTA exit.
+    if (warp_idx == 0 and cute::elect_one_sync())
+        cudaTriggerProgrammaticLaunchCompletion();
+
     // Deallocate tensor memory
     if (warp_idx == 0)
         Allocator().free(0, kNumTmemCols);
-
-    // Finalize the epilogue while the other warp deallocates tensor memory.
-    if (epilogue_warp_idx < kNumUMMAStoreThreads / 32)
-        epilogue_operator.finalize();
 
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)

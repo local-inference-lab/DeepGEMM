@@ -319,7 +319,7 @@ static torch::Tensor get_sparse_mqa_logits_metadata(const torch::Tensor& cu_seq_
     DG_HOST_ASSERT(cu_seq_len_k_start.scalar_type() == torch::kInt and cu_seq_len_k_start.is_contiguous());
     DG_HOST_ASSERT(cu_seq_len_k_end.scalar_type() == torch::kInt and cu_seq_len_k_end.is_contiguous());
 
-    const int split_kv = get_sparse_mqa_split_kv(qk_dtype);
+    const int split_kv = get_sparse_mqa_split_kv(qk_dtype, num_q_tokens);
     auto metadata = torch::empty({get_num_metadata_bytes(num_q_tokens, num_max_sparse_blocks, sparse_block_kv,
                                                          split_kv, false, runtime->get_num_sms())},
                                  sparse_kv_block_indices.options().dtype(torch::kUInt8));
@@ -354,7 +354,7 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& c
     DG_HOST_ASSERT(page_kv > 0 and page_kv % sparse_block_kv == 0);
     DG_HOST_ASSERT(sparse_kv_block_indices.scalar_type() == torch::kInt and sparse_kv_block_indices.is_contiguous());
 
-    const int split_kv = get_sparse_mqa_split_kv(qk_dtype);
+    const int split_kv = get_sparse_mqa_split_kv(qk_dtype, num_q_tokens);
     auto metadata = torch::empty({get_num_metadata_bytes(num_q_tokens, num_max_sparse_blocks, sparse_block_kv,
                                                          split_kv, true, runtime->get_num_sms())},
                                  sparse_kv_block_indices.options().dtype(torch::kUInt8));
