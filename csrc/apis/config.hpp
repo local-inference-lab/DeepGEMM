@@ -25,10 +25,10 @@ static void register_apis(pybind11::module_& m) {
         return runtime->get_tc_util();
     });
     m.def("set_pdl", [](const bool& new_enable_pdl) {
-        jit->default_launch_options.enable_pdl = new_enable_pdl;
+        runtime->set_pdl(new_enable_pdl);
     });
     m.def("get_pdl", []() {
-        return *jit->default_launch_options.enable_pdl;
+        return runtime->get_pdl();
     });
     m.def("use_deterministic_algorithms", [&](const bool enabled) {
         heuristics_runtime->use_deterministic_algorithms(enabled);

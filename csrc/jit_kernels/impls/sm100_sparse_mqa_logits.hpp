@@ -12,9 +12,17 @@ namespace deep_gemm {
 
 using namespace layout::sparse_mqa_logits;
 
-static int get_sparse_mqa_split_kv(const at::ScalarType qk_dtype) {
+static int get_sparse_mqa_split_kv(const at::ScalarType qk_dtype, const int num_q_tokens) {
     DG_HOST_ASSERT(qk_dtype == kPackedFP4 or qk_dtype == torch::kFloat8_e4m3fn);
+    // SM100/SM103 UMMA_M = 128 and UTCCP require SPLIT_KV % 128 == 0 (320 is invalid);
+    // use 256 (2 math warpgroups) when num_q_tokens <= 16 to raise active SM occupancy at small query counts.
+    if (num_q_tokens <= 16)
+        return 256;
     return qk_dtype == kPackedFP4 ? 640 : 512;
+}
+
+static int get_sparse_mqa_kv_splits_per_entry(const int num_q_tokens) {
+    return num_q_tokens <= 16 ? 2 : 8;
 }
 
 static int64_t get_num_metadata_bytes(const int num_q_tokens, const int num_max_sparse_blocks,
@@ -35,6 +43,31 @@ static int64_t get_num_metadata_bytes(const int num_q_tokens, const int num_max_
            num_max_schedule_entries * static_cast<int64_t>(sizeof(ScheduleEntry));
 }
 
+static int get_sparse_mqa_smem_bytes(const bool is_fp4, const int sparse_block_kv, const int split_kv) {
+    auto size_for = [&]<int kBlockKV, int kSplitKV>() -> int {
+        return is_fp4 ?
+            static_cast<int>(sizeof(SharedStorage<kBlockQ, kBlockKV, kSplitKV, 2, 5, 5, cutlass::float_e2m1_t>)) :
+            static_cast<int>(sizeof(SharedStorage<kBlockQ, kBlockKV, kSplitKV, 2, 3, 5, cutlass::float_e4m3_t>));
+    };
+    if (sparse_block_kv == 8) {
+        switch (split_kv) {
+            case 256: return size_for.template operator()<8, 256>();
+            case 384: return size_for.template operator()<8, 384>();
+            case 512: return size_for.template operator()<8, 512>();
+            case 640: return size_for.template operator()<8, 640>();
+        }
+    } else {
+        switch (split_kv) {
+            case 256: return size_for.template operator()<16, 256>();
+            case 384: return size_for.template operator()<16, 384>();
+            case 512: return size_for.template operator()<16, 512>();
+            case 640: return size_for.template operator()<16, 640>();
+        }
+    }
+    DG_HOST_ASSERT(false and "Unsupported sparse MQA split_kv");
+    return 0;
+}
+
 static void launch_sm100_sparse_mqa_logits(const bool is_paged, const bool use_unaligned_ks,
                                            const int sparse_block_kv,
                                            const torch::Tensor& q, const torch::Tensor& sf_q,
@@ -44,7 +77,8 @@ static void launch_sm100_sparse_mqa_logits(const bool is_paged, const bool use_u
     constexpr int kNumQStages = 2;
     constexpr int kNumTmemStages = 5;
     const bool is_fp4 = q.scalar_type() == kPackedFP4;
-    const int split_kv = get_sparse_mqa_split_kv(q.scalar_type());
+    const int num_q_tokens = static_cast<int>(q.size(0));
+    const int split_kv = get_sparse_mqa_split_kv(q.scalar_type(), num_q_tokens);
     const int num_math_warpgroups = split_kv / 128;
     const int num_kv_stages = is_fp4 ? 5 : 3;
     const auto qk_dtype_name = is_fp4 ? "cutlass::float_e2m1_t" : "cutlass::float_e4m3_t";
@@ -53,7 +87,6 @@ static void launch_sm100_sparse_mqa_logits(const bool is_paged, const bool use_u
     DG_HOST_ASSERT(metadata.dim() == 1 and metadata.scalar_type() == torch::kUInt8 and metadata.is_contiguous() and
                    metadata.numel() >= static_cast<int64_t>(sizeof(MetadataHeader)));
     const uint32_t num_heads = static_cast<uint32_t>(weights.size(1));
-    const int num_q_tokens = static_cast<int>(q.size(0));
     const int swizzle_mode = is_fp4 ? kHeadDim / 2 : kHeadDim;
     const auto tensor_map_q = make_tma_2d_desc(q, kHeadDim, num_q_tokens * num_heads, kHeadDim, kBlockQ * num_heads,
                                                static_cast<int>(q.stride(is_paged ? 2 : 1)), swizzle_mode,
@@ -70,13 +103,7 @@ static void launch_sm100_sparse_mqa_logits(const bool is_paged, const bool use_u
                                          static_cast<int>(kv.stride(0)), swizzle_mode, 0, false, not is_fp4);
         tensor_map_sf_kv = make_tma_2d_desc(sf_kv, num_kv_tokens, 1, kNumKVTokensPerTMA, 1, 0, 0);
     }
-    const int num_smem_bytes = is_fp4 ?
-        (sparse_block_kv == 8 ?
-            static_cast<int>(sizeof(SharedStorage<kBlockQ, 8, 640, kNumQStages, 5, kNumTmemStages, cutlass::float_e2m1_t>)) :
-            static_cast<int>(sizeof(SharedStorage<kBlockQ, 16, 640, kNumQStages, 5, kNumTmemStages, cutlass::float_e2m1_t>))) :
-        (sparse_block_kv == 8 ?
-            static_cast<int>(sizeof(SharedStorage<kBlockQ, 8, 512, kNumQStages, 3, kNumTmemStages, cutlass::float_e4m3_t>)) :
-            static_cast<int>(sizeof(SharedStorage<kBlockQ, 16, 512, kNumQStages, 3, kNumTmemStages, cutlass::float_e4m3_t>)));
+    const int num_smem_bytes = get_sparse_mqa_smem_bytes(is_fp4, sparse_block_kv, split_kv);
     DG_HOST_ASSERT(num_smem_bytes <= SM100ArchSpec::smem_capacity);
 
     const int num_sms = runtime->get_num_sms();
@@ -114,6 +141,7 @@ static void __instantiate_kernel() {{
                 .num_smem_bytes = num_smem_bytes,
                 .grid_dim = dim3(num_sms, 1, 1),
                 .block_dim = dim3(get_num_threads(num_math_warpgroups), 1, 1),
+                .enable_pdl = runtime->get_pdl(),
             },
             static_cast<int>(logits.stride(0)), static_cast<int>(kv.stride(0)), logits.data_ptr(),
             kv.data_ptr(), metadata.data_ptr<uint8_t>(), tensor_map_q, tensor_map_sf_q, tensor_map_weights
@@ -124,6 +152,7 @@ static void __instantiate_kernel() {{
                 .num_smem_bytes = num_smem_bytes,
                 .grid_dim = dim3(num_sms, 1, 1),
                 .block_dim = dim3(get_num_threads(num_math_warpgroups), 1, 1),
+                .enable_pdl = runtime->get_pdl(),
             },
             static_cast<int>(logits.stride(0)), num_kv_tokens, logits.data_ptr(), kv.data_ptr(), sf_kv.data_ptr<int>(),
             metadata.data_ptr<uint8_t>(), tensor_map_q, tensor_map_sf_q, tensor_map_weights,
@@ -148,9 +177,9 @@ static void launch_sm100_sparse_mqa_logits_metadata(const bool is_paged,
                                                     const int* block_table,
                                                     const int* indices) {
     constexpr int kNumMetadataThreads = 256;
-    constexpr int kNumKVSplitsPerEntry = 8;
     DG_HOST_ASSERT(not is_paged or not use_unaligned_ks);
     const int num_q_tokens = static_cast<int>(sparse_kv_block_indices.size(0));
+    const int num_kv_splits_per_entry = get_sparse_mqa_kv_splits_per_entry(num_q_tokens);
     const int num_max_sparse_blocks = static_cast<int>(sparse_kv_block_indices.size(1));
     const int num_sms = runtime->get_num_sms();
     const int num_ctas = std::min(is_paged ? num_q_tokens : ceil_div<int>(num_q_tokens, kBlockQ), num_sms * 4);
@@ -159,7 +188,7 @@ static void launch_sm100_sparse_mqa_logits_metadata(const bool is_paged,
     int num_smem_bytes = (kBlockQ * num_max_sparse_blocks + num_max_merged_kv_blocks + num_max_kv_splits) *
                          static_cast<int>(sizeof(uint32_t));
     num_smem_bytes += (kNumMetadataThreads / 32) * static_cast<int>(sizeof(uint32_t));
-    num_smem_bytes += (1 + kNumMetadataThreads / 32 * (kNumKVSplitsPerEntry + 1)) * static_cast<int>(sizeof(uint32_t));
+    num_smem_bytes += (1 + kNumMetadataThreads / 32 * (num_kv_splits_per_entry + 1)) * static_cast<int>(sizeof(uint32_t));
     num_smem_bytes = align(num_smem_bytes, 16);
     const int num_q_block_bytes = align<int>((3 + kBlockQ) * static_cast<int>(sizeof(uint32_t)), 16);
     num_smem_bytes = align(num_smem_bytes + num_q_block_bytes + static_cast<int>(sizeof(uint32_t)), 128);
@@ -180,16 +209,17 @@ static void __instantiate_kernel() {{
     >);
 }};
 )", kBlockQ, num_max_sparse_blocks, split_kv, sparse_block_kv,
-        kNumKVSplitsPerEntry, kNumMetadataThreads, num_smem_bytes,
+        num_kv_splits_per_entry, kNumMetadataThreads, num_smem_bytes,
         is_paged ? "true" : "false", use_unaligned_ks ? "true" : "false",
         kBlockQ, split_kv, sparse_block_kv,
-        num_max_sparse_blocks, page_kv, kNumKVSplitsPerEntry, num_sms, kNumMetadataThreads));
+        num_max_sparse_blocks, page_kv, num_kv_splits_per_entry, num_sms, kNumMetadataThreads));
 
     jit->launch(
         kernel, {
             .num_smem_bytes = num_smem_bytes,
             .grid_dim = dim3(num_ctas, 1, 1),
             .block_dim = dim3(kNumMetadataThreads, 1, 1),
+            .enable_pdl = runtime->get_pdl(),
         },
         num_q_tokens, num_kv_tokens,
         cu_seq_len_k_start, cu_seq_len_k_end,

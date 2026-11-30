@@ -493,12 +493,18 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // Early shared-weight issue: only B and the scheduling warp may start
     // before the predecessor completes. They access immutable descriptors and
     // CTA-local metadata. Activation, dispatch, epilogue and peer reads wait.
-    // dsv41 E1: no `(kNumExperts % 256) != 0` term (it only guarded the ready flag's location, see fd_ready below)
+    // Enabled for M <= 32 when shared L1 fits ahead of any host-lane clusters and fd_ready does not alias smem_d.
+    constexpr uint32_t kNumSharedL1Clusters = (L1_SHAPE_N * kNumSharedExperts) / BLOCK_N / 2;
+    const auto get_drp_lane = [&]() {
+        return drp_host ? cute::min(w6p3::ld_volatile_u32(cumulative_local_expert_recv_stats + 10), kNumSMs / 2 - 1) : 0u;
+    };
     const bool early_shared_weights = kHasShared and kNumRanks == 1 and
-        BLOCK_M == 16 and num_tokens <= 16;
+        BLOCK_M == 16 and num_tokens <= 32 and
+        ((kNumExpertsPerRank % 256 != 0) or num_tokens <= 16) and
+        math::ceil_div(num_tokens, BLOCK_M) * kNumSharedL1Clusters <= (kNumSMs / 2 - get_drp_lane());
     // dsv41 R1: decode-sized calls whose producer is the W4 router (C11 flag_mode, set by the host) start on its ready
     // flag instead of its grid's completion (w6p3::dep_wait)
-    const bool r1_flag = kNumRanks == 1 and num_tokens <= 16 and w6p3::ld_volatile_u32(&w6c11->flag_mode) == 1u;
+    const bool r1_flag = kNumRanks == 1 and num_tokens <= 32 and w6p3::ld_volatile_u32(&w6c11->flag_mode) == 1u;
     if (not early_shared_weights or
         (warp_idx != kNumDispatchWarps + 1 and warp_idx != kNumDispatchWarps + 3))
         w6p3::dep_wait(w6c11, r1_flag, kNumThreads - (early_shared_weights ? 64u : 0u),
@@ -526,9 +532,9 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     constexpr bool kFdPadFlag = (kNumExperts % 256) != 0;
     constexpr bool kFastDispatchPossible = kNumRanks == 1;
     const bool fast_dispatch = kFastDispatchPossible and num_tokens <= 64;
-    // All-token head: these descriptors are prepared by the predecessor before
-    // griddepcontrol.wait completes. One block per expert, with original counts.
-    const bool allt_head = kHasShared and fast_dispatch and BLOCK_M == 16 and num_tokens <= 16;
+    // All-token head: reads shared_l1_acts directly without 1D TMA pull/scatter when the entire batch fits one BLOCK_M tile.
+    const bool allt_head = kHasShared and fast_dispatch and
+        ((BLOCK_M == 16 and num_tokens <= 16) or (BLOCK_M == 32 and num_tokens <= 32));
     const auto allt_slot = [&](const uint32_t token, const uint32_t expert) {
         uint32_t slot = kNumTopk;
         if (token < num_tokens) {
@@ -546,20 +552,11 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // epilogue's smem_d is not safe there); otherwise the last word of smem_d, which only the epilogue writes, and
     // only for tasks the scheduler publishes after its fetch (no early shared-L1 task above T = 16; the send buffers
     // hold pulls). The dispatch warps never spin on it (they did the counting), so a later epilogue write is harmless.
-    uint32_t* const fd_ready = kFdPadFlag ? fd_counts + kNumExperts :  // alignment padding (cleared with the counts)
-        allt_head ? reinterpret_cast<uint32_t*>(shared_storage.dispatch_send_buffer[kNumDispatchWarps - 1]) + kNumBytesPerPull / 4 - 1 :
-                    reinterpret_cast<uint32_t*>(&shared_storage.smem_d) + sizeof(shared_storage.smem_d) / 4 - 1;
-    if (fast_dispatch)
-        scheduler.use_local_counts(fd_counts, fd_ready);
-    if (r1_flag)  // dsv41 R1: the scheduler's early-shared-weights wait spins on the router's flag too
-        scheduler.use_r1(&w6c11->ready, &w6c11->r1_fallbacks);
-    // Derpseek host lane: control word 10 = lane clusters (the last ones; 0 = off), words 12-13 = host claim counters
-    if (drp_host and not drp_indir) {
-        const uint32_t drp_lane = cute::min(static_cast<uint32_t>(__ldg(cumulative_local_expert_recv_stats + 10)), kNumSMs / 2 - 1);
-        if (drp_lane != 0)
-            scheduler.use_host_lane(drp_num_host, reinterpret_cast<uint32_t*>(cumulative_local_expert_recv_stats + 12),
-                                    blockIdx.x / 2 >= kNumSMs / 2 - drp_lane, drp_lane);
-    }
+    const auto get_fd_ready = [&]() -> uint32_t* {
+        return kFdPadFlag ? fd_counts + kNumExperts :  // alignment padding (cleared with the counts)
+            allt_head ? reinterpret_cast<uint32_t*>(shared_storage.dispatch_send_buffer[kNumDispatchWarps - 1]) + kNumBytesPerPull / 4 - 1 :
+                        reinterpret_cast<uint32_t*>(&shared_storage.smem_d) + sizeof(shared_storage.smem_d) / 4 - 1;
+    };
 
     // MMA pipeline and TMA phases
     uint32_t stage_idx = 0, phase = 0;
@@ -582,14 +579,14 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     constexpr uint32_t kAfterWorkspaceCleanBarrierTag = 2;
 
     // Adjust registers
-    // NOTES: more experts per rank will cost more schedulers' registers
+    // NOTES: more experts per rank will cost more schedulers' registers; 104 regs/thread for scheduler/MMA warps eliminates Warp-7 spills within 65536 regs/SM.
     constexpr bool kUseMoreEpilogueRegisters = kNumExpertsPerRank <= 64;
-    constexpr uint32_t kNumDispatchRegisters = kUseMoreEpilogueRegisters ? 48 : 96;
-    constexpr uint32_t kNumNonEpilogueRegisters = kUseMoreEpilogueRegisters ? 40 : 88;
+    constexpr uint32_t kNumDispatchRegisters = kUseMoreEpilogueRegisters ? 48 : 88;
+    constexpr uint32_t kNumNonEpilogueRegisters = kUseMoreEpilogueRegisters ? 40 : 104;
     constexpr uint32_t kNumEpilogueRegisters = kUseMoreEpilogueRegisters ? 208 : 160;
     DG_STATIC_ASSERT(kNumDispatchRegisters * kNumDispatchThreads +
                      kNumNonEpilogueRegisters * kNumNonEpilogueThreads +
-                     kNumEpilogueRegisters * kNumEpilogueThreads <= 64512,
+                     kNumEpilogueRegisters * kNumEpilogueThreads <= 65536,
                      "Too many registers");
 
     // Grid sync index assignments (dispatch and epilogue use separate counters to avoid conflicts)
@@ -628,6 +625,8 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         };
 
         if (fast_dispatch) {
+            uint32_t* const fd_ready = get_fd_ready();
+            scheduler.use_local_counts(fd_counts, fd_ready);
             // Every SM counts all the call's routes itself: no send-count atomics, grid syncs or barrier
             const int64_t* fd_topk = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
             for (uint32_t i = thread_idx; i < num_tokens * kNumTopk; i += kNumDispatchThreads) {
@@ -962,11 +961,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
             if (warp_idx == 0 and cute::elect_one_sync()) {
-                *workspace.get_l1_task_count_ptr() = 0;
-                *workspace.get_l2_task_count_ptr() = 0;
+                workspace.get_l1_task_count_ptr()[0] = 0;
+                workspace.get_l1_task_count_ptr()[1] = 0;
+                workspace.get_l2_task_count_ptr()[0] = 0;
+                workspace.get_l2_task_count_ptr()[1] = 0;
                 *workspace.get_shared_l1_task_count_ptr() = 0;
                 *workspace.get_shared_l2_task_count_ptr() = 0;
-                if (drp_host and not drp_indir) {   // Derpseek host lane claim counters
+                if (drp_host and not drp_indir) {   // Derpseek static host lane claim counters
                     cumulative_local_expert_recv_stats[12] = 0;
                     cumulative_local_expert_recv_stats[13] = 0;
                 }
@@ -1200,7 +1201,9 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                                  : "l"(cumulative_local_expert_recv_stats + 16 + task_info.local_expert_idx)
                                  : "memory");
                     drp_row = mapped_slot < 0;
-                    drp_expert_idx = drp_row ? task_info.local_expert_idx : static_cast<uint32_t>(mapped_slot);
+                    drp_expert_idx = drp_row
+                        ? (mapped_slot <= -2 ? static_cast<uint32_t>(-mapped_slot - 2) : task_info.local_expert_idx)
+                        : static_cast<uint32_t>(mapped_slot);
                 } else {
                     drp_row = task_info.local_expert_idx < drp_num_host;
                     drp_expert_idx = drp_row ? task_info.local_expert_idx : (task_info.local_expert_idx - drp_num_host);
@@ -1401,8 +1404,28 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // Do mainloop by the leader CTA
-        if (is_leader_cta)
+        if (is_leader_cta) {
+            if (fast_dispatch)
+                scheduler.use_local_counts(fd_counts, get_fd_ready());
+            if (r1_flag)  // dsv41 R1: the scheduler's early-shared-weights wait spins on the router's flag too
+                scheduler.use_r1(&w6c11->ready, &w6c11->r1_fallbacks);
+            // Derpseek host lane: control word 10 = lane clusters (the last ones; 0 = off).
+            // Static DRPS uses control words 12-13 as host claim counters; dynamic DRPI stores layer_epoch
+            // in words 12-13, so it uses the unused [1] slots of workspace l1/l2 task counters instead.
+            if (drp_host) {
+                const uint32_t drp_lane = get_drp_lane();
+                if (drp_lane != 0) {
+                    uint32_t* const drp_cnt1 = drp_indir ? workspace.get_l1_task_count_ptr() + 1
+                                                         : reinterpret_cast<uint32_t*>(cumulative_local_expert_recv_stats + 12);
+                    uint32_t* const drp_cnt2 = drp_indir ? workspace.get_l2_task_count_ptr() + 1
+                                                         : reinterpret_cast<uint32_t*>(cumulative_local_expert_recv_stats + 13);
+                    scheduler.use_host_lane(drp_num_host, drp_cnt1, drp_cnt2,
+                                            blockIdx.x / 2 >= kNumSMs / 2 - drp_lane, drp_lane,
+                                            drp_indir ? cumulative_local_expert_recv_stats + 16 : nullptr);
+                }
+            }
             scheduler.mainloop(num_tokens);
+        }
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
@@ -2152,6 +2175,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             }
             __syncwarp();
         }
+        if constexpr (kNumRanks > 1)
+            ptx::tma_store_wait<0>();
+        // Signal dependent kernels as soon as all y combine writes and metadata updates on this CTA are complete,
+        // overlapping dispatch workspace cleanup and cluster teardown.
+        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+        if (epilogue_warp_idx == 0 and cute::elect_one_sync())
+            cudaTriggerProgrammaticLaunchCompletion();
     }
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)

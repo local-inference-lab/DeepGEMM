@@ -170,11 +170,12 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
     constexpr uint32_t kNumWarpGroups = kNumThreads / 128;
     constexpr uint32_t kNumMathThreads = kNumMathWarpGroups * 128;
     constexpr uint32_t kNumKVCopyThreads = kNumMathWarpGroups * 32;
+    constexpr uint32_t kNumKVCopyWarpgroups = math::constexpr_ceil_div(kNumMathWarpGroups, 4u);
     constexpr uint32_t kNumEntryRegisters = (512 / kNumWarpGroups / 8) * 8;
     constexpr uint32_t kNumControlRegisters = 64;
     constexpr uint32_t kNumKVCopyRegisters = 64;
     constexpr uint32_t kNumMathRegisters = cute::min(120u, ((kNumEntryRegisters * kNumWarpGroups - kNumControlRegisters -
-        kNumKVCopyRegisters * (kNumKVCopyThreads / 128)) / kNumMathWarpGroups / 8) * 8);
+        kNumKVCopyRegisters * kNumKVCopyWarpgroups) / kNumMathWarpGroups / 8) * 8);
 
     // Memory configs
     using smem_t = SharedStorage<BLOCK_Q, SPARSE_BLOCK_KV, SPLIT_KV,
@@ -190,12 +191,12 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
     // Template checks
     DG_STATIC_ASSERT(BLOCK_Q == 2, "Sparse MQA requires BLOCK_Q=2");
     DG_STATIC_ASSERT(kNumHeads > 0 and kNumHeads <= kNumMaxHeads and kNumHeads % 4 == 0, "Invalid head count");
-    DG_STATIC_ASSERT(kNumMathWarpGroups == 4 or kNumMathWarpGroups == 5,
+    DG_STATIC_ASSERT(kNumMathWarpGroups >= 2 and kNumMathWarpGroups <= 5,
                      "Invalid number of math warpgroups");
     DG_STATIC_ASSERT(kNumTmemStages >= kNumMathWarpGroups, "Invalid TMEM stage count");
     DG_STATIC_ASSERT(kNumTmemCols <= 512 and kNumThreads <= 1024, "Sparse MQA resource overflow");
     DG_STATIC_ASSERT(kNumMathRegisters * kNumMathWarpGroups + kNumControlRegisters +
-                     kNumKVCopyRegisters * (kNumKVCopyThreads / 128) <= kNumEntryRegisters * kNumWarpGroups,
+                     kNumKVCopyRegisters * kNumKVCopyWarpgroups <= kNumEntryRegisters * kNumWarpGroups,
                      "Register reconfiguration exceeds the CTA entry pool");
 
     // Thread indices
@@ -637,6 +638,8 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
             smem.empty_q_barriers[q_stage_idx].arrive();
         }
         cutlass::arch::NamedBarrier(kNumMathThreads, 0).sync();
+        if (warp_idx == 0 and cute::elect_one_sync())
+            cudaTriggerProgrammaticLaunchCompletion();
         if (warp_idx == 0)
             cute::TMEM::Allocator1Sm().free(0, kNumTmemCols);
     } else {

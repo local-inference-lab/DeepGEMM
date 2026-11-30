@@ -336,35 +336,44 @@ struct MegaMoEScheduler {
         fd_ready = ready;
     }
 
-    // Derpseek host lane: rows < drp_num_host are host rows (pinned Grace memory, read over NVLink-C2C at ~340 GB/s
-    // for the whole link). A host tile holds its SM while its bytes trickle in, so only the last drp_lane clusters
-    // claim host tasks (from two counters of the control block); every other cluster claims HBM tasks from the stock
-    // counters, offset past the host tasks, and never waits on the link. A lane cluster joins the HBM work once the
-    // host tasks are all claimed. Only in L1-first calls (fast dispatch, no ring wrap); otherwise the stock schedule.
+    // Derpseek host lane: cold C2C experts (slot == -1 under DRPI, or expert_idx < drp_num_host under DRPS)
+    // are claimed exclusively by the last drp_lane clusters starting at t = 0 (Linear1 then Linear2), while
+    // HBM + compact-staged experts run concurrently on the remaining clusters. Lane clusters join HBM work
+    // once all cold C2C tasks are claimed. Only in L1-first fast-dispatch calls without ring wrap.
+    DG_STATIC_ASSERT(kNumExpertsPerLane <= 32, "Too many experts per lane for cold-expert bitmask");
+    static constexpr uint32_t kColdExpertBit = 0x80000000u;
     uint32_t drp_num_host = 0;
-    uint32_t* drp_cnt = nullptr;     // [0] host L1 claims, [1] host L2 claims; zeroed with the stock counters
+    uint32_t* drp_cnt1 = nullptr;          // host L1 claims; zeroed with the stock counters
+    uint32_t* drp_cnt2 = nullptr;          // host L2 claims; zeroed with the stock counters
+    const int32_t* drp_slot_map = nullptr; // DRPI active_slot_map (null for DRPS / stock)
     bool drp_is_lane = false;
-    uint32_t drp_h1 = 0, drp_h2 = 0; // host L1 / L2 task counts of this call (0: lane off)
-    uint32_t drp_state = 2;          // 0 host L1, 1 host L2, 2 HBM tasks
-    uint32_t drp_lane_n = 0;         // lane clusters
-    CUTLASS_DEVICE void use_host_lane(const uint32_t num_host, uint32_t* cnt, const bool is_lane, const uint32_t lane_n) {
+    uint32_t drp_h1 = 0, drp_h2 = 0;       // host L1 / L2 task counts of this call (0: lane off)
+    uint32_t drp_hbm_blocks = 0;           // HBM + compact-staged M-blocks when host lane is active
+    uint32_t drp_state = 2;                // 0 host L1, 1 host L2, 2 HBM tasks
+    uint32_t drp_lane_n = 0;               // lane clusters
+    CUTLASS_DEVICE void use_host_lane(const uint32_t num_host, uint32_t* cnt1, uint32_t* cnt2,
+                                      const bool is_lane, const uint32_t lane_n,
+                                      const int32_t* slot_map = nullptr) {
         drp_num_host = num_host;
-        drp_cnt = cnt;
+        drp_cnt1 = cnt1;
+        drp_cnt2 = cnt2;
         drp_is_lane = is_lane;
         drp_lane_n = lane_n;
+        drp_slot_map = slot_map;
     }
 
-    // Fair first wave (fast-dispatch calls): totals per task kind, and this scheduler's valid publishes so far
+    // Fair first wave (fast-dispatch calls): shared task totals and count of valid publishes by this scheduler.
+    // Routed HBM L1/L2 totals are derived directly from drp_hbm_blocks (drp_hbm_blocks * kNumL1Clusters / kNumL2Clusters).
     uint32_t fair_published = 0;
     bool fair_on = false;
-    uint32_t fair_s1 = 0, fair_s2 = 0, fair_r1 = 0, fair_r2 = 0;
+    uint32_t fair_s1 = 0, fair_s2 = 0;
     CUTLASS_DEVICE uint32_t fair_claimed() const {
         // Derpseek host lane: only HBM and shared claims count. Host tasks are claimable by the lane clusters alone, so
         // a first wave that waited for them could never fill (a call with 7 host blocks of 8 deadlocked here)
         return cute::min(ptx::ld_volatile(workspace.get_shared_l1_task_count_ptr()), fair_s1) +
                cute::min(ptx::ld_volatile(workspace.get_shared_l2_task_count_ptr()), fair_s2) +
-               cute::min(ptx::ld_volatile(workspace.get_l1_task_count_ptr()), fair_r1 - drp_h1) +
-               cute::min(ptx::ld_volatile(workspace.get_l2_task_count_ptr()), fair_r2 - drp_h2);
+               cute::min(ptx::ld_volatile(workspace.get_l1_task_count_ptr()), drp_hbm_blocks * kNumL1Clusters) +
+               cute::min(ptx::ld_volatile(workspace.get_l2_task_count_ptr()), drp_hbm_blocks * kNumL2Clusters);
     }
     // Before a claim: the second one waits until every cluster has one task (or all tasks are taken)
     CUTLASS_DEVICE void fair_gate() {
@@ -377,7 +386,9 @@ struct MegaMoEScheduler {
         if (drp_active and drp_is_lane)
             return;
         const uint32_t fair_clusters = kNumSMs / 2 - (drp_active ? drp_lane_n : 0u);
-        const uint32_t target = cute::min(fair_clusters, fair_s1 + fair_s2 + (fair_r1 - drp_h1) + (fair_r2 - drp_h2));
+        const uint32_t target = cute::min(
+            fair_clusters,
+            fair_s1 + fair_s2 + drp_hbm_blocks * (kNumL1Clusters + kNumL2Clusters));
         const uint64_t t0 = drp_now();
         while (fair_claimed() < target) {
             if (drp_now() - t0 > DRP_SPIN_NS) {
@@ -386,16 +397,16 @@ struct MegaMoEScheduler {
                            "l2 %u/%u host %u/%u %u/%u) lane %d state %u blocks %u\n", blockIdx.x, target, fair_claimed(),
                            ptx::ld_volatile(workspace.get_shared_l1_task_count_ptr()), fair_s1,
                            ptx::ld_volatile(workspace.get_shared_l2_task_count_ptr()), fair_s2,
-                           ptx::ld_volatile(workspace.get_l1_task_count_ptr()), fair_r1,
-                           ptx::ld_volatile(workspace.get_l2_task_count_ptr()), fair_r2,
-                           drp_cnt ? ptx::ld_volatile(drp_cnt) : 0u, drp_h1, drp_cnt ? ptx::ld_volatile(drp_cnt + 1) : 0u, drp_h2,
+                           ptx::ld_volatile(workspace.get_l1_task_count_ptr()), drp_hbm_blocks * kNumL1Clusters,
+                           ptx::ld_volatile(workspace.get_l2_task_count_ptr()), drp_hbm_blocks * kNumL2Clusters,
+                           drp_cnt1 ? ptx::ld_volatile(drp_cnt1) : 0u, drp_h1, drp_cnt2 ? ptx::ld_volatile(drp_cnt2) : 0u, drp_h2,
                            (int) drp_is_lane, drp_state, num_total_m_blocks);
                 asm volatile("trap;");
             }
         }
     }
 
-    CUTLASS_DEVICE void fetch_expert_recv_count(const bool counts_ready = false) {
+    CUTLASS_DEVICE void fetch_expert_recv_count(const bool counts_ready = false, const bool setup_host_lane = false) {
         if (fd_counts != nullptr) {
             if (not counts_ready) {
                 const uint64_t t0 = drp_now();
@@ -434,17 +445,48 @@ struct MegaMoEScheduler {
         const uint32_t min_l1_warmup_waves = get_num_l1_warmup_waves(
             num_total_m_blocks, kNumSMs / 2, kNumL1Clusters, kNumL2Clusters);
         num_sched_l1_waves = cute::min(min_l1_warmup_waves, num_total_l1_waves);
-        // W6 L1-first (fast dispatch: no ring wrap possible): all routed L1 claims before any routed L2 claim
+        // W6 L1-first (fast dispatch: no ring wrap possible): all HBM L1 claims before any HBM L2 claim.
+        // Use task count (not cluster-total waves) so reduced HBM cluster count with host lane active cannot fall through early.
         if (fd_counts != nullptr and num_total_m_blocks <= kNumRingBlocks)
-            num_sched_l1_waves = num_total_l1_waves;
-        // Derpseek host lane: host rows come first in the pool, so their tasks are the first L1 / L2 task indices
+            num_sched_l1_waves = num_total_l1_tasks;
+
         drp_h1 = drp_h2 = 0;
+        drp_hbm_blocks = num_total_m_blocks;
         drp_state = 2;
-        if (drp_cnt != nullptr and drp_num_host != 0 and fd_counts != nullptr and num_total_m_blocks <= kNumRingBlocks) {
-            const uint32_t host_blocks = get_pool_block_offset(drp_num_host);
-            drp_h1 = host_blocks * kNumL1Clusters;
-            drp_h2 = host_blocks * kNumL2Clusters;
-            drp_state = (host_blocks != 0 and drp_is_lane) ? 0u : 2u;
+        if (setup_host_lane and drp_cnt1 != nullptr and drp_cnt2 != nullptr and
+            fd_counts != nullptr and num_total_m_blocks <= kNumRingBlocks and
+            (drp_slot_map != nullptr or drp_num_host != 0)) {
+            uint32_t cold_blocks = 0;
+            const uint32_t lane_idx = ptx::get_lane_idx();
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
+                const uint32_t expert_idx = i * 32 + lane_idx;
+                const uint32_t tok = stored_num_tokens_per_expert[i] & ~kColdExpertBit;
+                bool is_cold = false;
+                if (expert_idx < kNumExpertsPerRank and tok > 0u) {
+                    if (drp_slot_map != nullptr) {
+                        int32_t mapped_slot = -1;
+                        asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                                     : "=r"(mapped_slot)
+                                     : "l"(drp_slot_map + expert_idx)
+                                     : "memory");
+                        // Under DRPI, slot == -1 is NVLink-C2C cold; >= 0 is HBM and <= -2 is compact-HBM-staged.
+                        is_cold = (mapped_slot == -1);
+                    } else {
+                        is_cold = (expert_idx < drp_num_host);
+                    }
+                }
+                stored_num_tokens_per_expert[i] = is_cold ? (tok | kColdExpertBit) : tok;
+                if (is_cold)
+                    cold_blocks += math::ceil_div(tok, BLOCK_M);
+            }
+            const uint32_t host_blocks = __reduce_add_sync(0xffffffff, cold_blocks);
+            if (host_blocks != 0 and drp_lane_n != 0) {
+                drp_h1 = host_blocks * kNumL1Clusters;
+                drp_h2 = host_blocks * kNumL2Clusters;
+                drp_hbm_blocks = num_total_m_blocks - host_blocks;
+                drp_state = drp_is_lane ? 0u : 2u;
+            }
         }
     }
 
@@ -452,35 +494,50 @@ struct MegaMoEScheduler {
                                         const uint32_t& task_idx,
                                         const uint32_t& num_clusters,
                                         const uint32_t& shape_n,
-                                        const uint32_t& shape_k) const {
+                                        const uint32_t& shape_k,
+                                        const int filter_mode = -1) const {
         const uint32_t lane_idx = ptx::get_lane_idx();
         const uint32_t m_block_idx = task_idx / num_clusters;
         const uint32_t n_cluster_idx = task_idx % num_clusters;
 
         task_info_t result(block_phase, 0, 0, n_cluster_idx, m_block_idx, 0, shape_n, shape_k);
-        uint32_t block_offset = 0;
+        uint32_t filtered_block_offset = 0;
+        uint32_t canonical_block_offset = 0;
         #pragma unroll
         for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
-            // Reduce whether task fall in the expert
+            // Reduce whether task falls in the expert (while keeping canonical pool_block_idx)
             const uint32_t expert_idx = i * 32 + lane_idx;
-            const uint32_t num_tokens = stored_num_tokens_per_expert[i];
+            const uint32_t raw = stored_num_tokens_per_expert[i];
+            const bool is_cold = (raw & kColdExpertBit) != 0u;
+            const uint32_t num_tokens = raw & ~kColdExpertBit;
             const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
-            const uint32_t inclusive_num_m_blocks = math::warp_inclusive_sum(num_m_blocks, lane_idx);
-            const uint32_t lane_pool_block_offset = block_offset + inclusive_num_m_blocks - num_m_blocks;
-            const bool is_owner = expert_idx < kNumExpertsPerRank and
-                m_block_idx >= lane_pool_block_offset and m_block_idx < lane_pool_block_offset + num_m_blocks;
+            const bool matches = (filter_mode < 0) or (is_cold == (filter_mode > 0));
+            const uint32_t filtered_m_blocks = matches ? num_m_blocks : 0u;
+
+            const uint32_t inclusive_filtered = math::warp_inclusive_sum(filtered_m_blocks, lane_idx);
+            const uint32_t inclusive_canonical = filter_mode < 0
+                ? inclusive_filtered
+                : math::warp_inclusive_sum(num_m_blocks, lane_idx);
+            const uint32_t lane_filtered_offset = filtered_block_offset + inclusive_filtered - filtered_m_blocks;
+            const uint32_t lane_canonical_offset = canonical_block_offset + inclusive_canonical - num_m_blocks;
+
+            const bool is_owner = expert_idx < kNumExpertsPerRank and matches and
+                m_block_idx >= lane_filtered_offset and m_block_idx < lane_filtered_offset + filtered_m_blocks;
             const uint32_t owner_mask = __ballot_sync(0xffffffff, is_owner);
 
             // Exchange the expert info
             if (owner_mask) {
                 const uint32_t owner_lane_idx = static_cast<uint32_t>(__ffs(owner_mask) - 1);
-                const uint32_t owner_m_block_idx = m_block_idx - lane_pool_block_offset;
+                const uint32_t owner_m_block_idx = m_block_idx - lane_filtered_offset;
+                const uint32_t owner_pool_block_idx = lane_canonical_offset + owner_m_block_idx;
                 const uint32_t owner_valid_m = cute::min(num_tokens - owner_m_block_idx * BLOCK_M, BLOCK_M);
                 result.local_expert_idx = ptx::exchange(expert_idx, owner_lane_idx);
                 result.m_block_idx = ptx::exchange(owner_m_block_idx, owner_lane_idx);
+                result.pool_block_idx = ptx::exchange(owner_pool_block_idx, owner_lane_idx);
                 result.valid_m = ptx::exchange(owner_valid_m, owner_lane_idx);
             }
-            block_offset += ptx::exchange(inclusive_num_m_blocks, 31);
+            filtered_block_offset += ptx::exchange(inclusive_filtered, 31);
+            canonical_block_offset += ptx::exchange(inclusive_canonical, 31);
         }
         return result;
     }
@@ -493,65 +550,105 @@ struct MegaMoEScheduler {
     }
 
     CUTLASS_DEVICE task_info_t get_next_task() {
+        BlockPhase chosen_phase = BlockPhase::None;
+        uint32_t chosen_task_idx = 0;
+        uint32_t chosen_num_clusters = 0;
+        uint32_t chosen_shape_n = 0;
+        uint32_t chosen_shape_k = 0;
+        int chosen_filter = -1;
+        bool need_l2_wait = false;
+
         if (drp_state == 0) {
-            const uint32_t idx = get_next_task_idx(drp_cnt);
-            if (idx < drp_h1)
-                return create_task(BlockPhase::Linear1, idx, kNumL1Clusters, L1_SHAPE_N, L1_SHAPE_K);
-            drp_state = 1;
-        }
-        if (drp_state == 1) {
-            // every host L1 task is claimed by now (this lane drained the counter), so no claim-order wait is needed;
-            // the L2 K blocks still wait for their L1 N blocks in the consumer (L2KBlockDependency)
-            const uint32_t idx = get_next_task_idx(drp_cnt + 1);
-            if (idx < drp_h2)
-                return create_task(BlockPhase::Linear2, idx, kNumL2Clusters, L2_SHAPE_N, L2_SHAPE_K);
-            drp_state = 2;
-        }
-        while (true) {
-            if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {
-                // One local L1 task per scheduler; globally this is one CTA-pair wave.
-                -- num_sched_l1_waves;
-
-                // No more L1 tasks
-                const uint32_t l1_task_idx = drp_h1 + get_next_task_idx(workspace.get_l1_task_count_ptr());
-                if (l1_task_idx >= num_total_m_blocks * kNumL1Clusters) {
-                    num_sched_l1_waves = kNumSchedL1WavesDone;
-                    continue;
-                }
-
-                // Create task
-                return create_task(BlockPhase::Linear1, l1_task_idx, kNumL1Clusters, L1_SHAPE_N, L1_SHAPE_K);
+            const uint32_t idx = get_next_task_idx(drp_cnt1);
+            if (idx < drp_h1) {
+                chosen_phase = BlockPhase::Linear1;
+                chosen_task_idx = idx;
+                chosen_num_clusters = kNumL1Clusters;
+                chosen_shape_n = L1_SHAPE_N;
+                chosen_shape_k = L1_SHAPE_K;
+                chosen_filter = 1;
             } else {
-                const uint32_t l2_task_idx = drp_h2 + get_next_task_idx(workspace.get_l2_task_count_ptr());
-                if (l2_task_idx >= num_total_m_blocks * kNumL2Clusters)
-                    break;
-
-                // The next task should be L1
-                if (num_sched_l1_waves != kNumSchedL1WavesDone)
-                    num_sched_l1_waves = 1;
-
-                // Create task
-                auto task_info = create_task(BlockPhase::Linear2, l2_task_idx, kNumL2Clusters, L2_SHAPE_N, L2_SHAPE_K);
-
-                // Wait until all required L1 tasks are fetched
-                const auto num_required_l1_tasks = (task_info.pool_block_idx + 1) * kNumL1Clusters;
-                const uint64_t t0 = drp_now();
-                while (drp_h1 + ptx::ld_volatile(workspace.get_l1_task_count_ptr()) < num_required_l1_tasks) {
-                    if (drp_now() - t0 > DRP_SPIN_NS) {
-                        if (ptx::get_lane_idx() == 0)
-                            printf("DERPSEEK MegaMoE stuck in the L2 claim-order wait: block %u pool block %u needs %u L1 "
-                                   "claims, have %u + %u (h1 %u h2 %u blocks %u waves %u lane %d state %u host claims %u %u)\n",
-                                   blockIdx.x, task_info.pool_block_idx, num_required_l1_tasks, drp_h1,
-                                   ptx::ld_volatile(workspace.get_l1_task_count_ptr()), drp_h1, drp_h2, num_total_m_blocks,
-                                   num_sched_l1_waves, (int) drp_is_lane, drp_state,
-                                   drp_cnt ? ptx::ld_volatile(drp_cnt) : 0u, drp_cnt ? ptx::ld_volatile(drp_cnt + 1) : 0u);
-                        asm volatile("trap;");
-                    }
-                }
-                return task_info;
+                drp_state = 1;
             }
         }
-        return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
+        if (chosen_phase == BlockPhase::None and drp_state == 1) {
+            // Every cold L1 task is claimed by now (this lane drained drp_cnt1), so cold L2 starts immediately without
+            // waiting for HBM L1 waves; each L2 K-block still waits on L2KBlockDependency in the consumer warp.
+            const uint32_t idx = get_next_task_idx(drp_cnt2);
+            if (idx < drp_h2) {
+                chosen_phase = BlockPhase::Linear2;
+                chosen_task_idx = idx;
+                chosen_num_clusters = kNumL2Clusters;
+                chosen_shape_n = L2_SHAPE_N;
+                chosen_shape_k = L2_SHAPE_K;
+                chosen_filter = 1;
+            } else {
+                drp_state = 2;
+            }
+        }
+        if (chosen_phase == BlockPhase::None) {
+            const int hbm_filter = (drp_h1 != 0) ? 0 : -1;
+            while (true) {
+                if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {
+                    // One local L1 task per scheduler; globally this is one CTA-pair wave.
+                    -- num_sched_l1_waves;
+
+                    // No more HBM L1 tasks
+                    const uint32_t l1_task_idx = get_next_task_idx(workspace.get_l1_task_count_ptr());
+                    if (l1_task_idx >= drp_hbm_blocks * kNumL1Clusters) {
+                        num_sched_l1_waves = kNumSchedL1WavesDone;
+                        continue;
+                    }
+
+                    chosen_phase = BlockPhase::Linear1;
+                    chosen_task_idx = l1_task_idx;
+                    chosen_num_clusters = kNumL1Clusters;
+                    chosen_shape_n = L1_SHAPE_N;
+                    chosen_shape_k = L1_SHAPE_K;
+                    chosen_filter = hbm_filter;
+                    break;
+                } else {
+                    const uint32_t l2_task_idx = get_next_task_idx(workspace.get_l2_task_count_ptr());
+                    if (l2_task_idx >= drp_hbm_blocks * kNumL2Clusters)
+                        return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
+
+                    // The next task should be L1
+                    if (num_sched_l1_waves != kNumSchedL1WavesDone)
+                        num_sched_l1_waves = 1;
+
+                    chosen_phase = BlockPhase::Linear2;
+                    chosen_task_idx = l2_task_idx;
+                    chosen_num_clusters = kNumL2Clusters;
+                    chosen_shape_n = L2_SHAPE_N;
+                    chosen_shape_k = L2_SHAPE_K;
+                    chosen_filter = hbm_filter;
+                    need_l2_wait = true;
+                    break;
+                }
+            }
+        }
+
+        auto task_info = create_task(
+            chosen_phase, chosen_task_idx, chosen_num_clusters, chosen_shape_n, chosen_shape_k, chosen_filter);
+        if (need_l2_wait) {
+            // Wait until all required HBM L1 tasks for this HBM block index are claimed
+            const uint32_t hbm_block_idx = chosen_task_idx / kNumL2Clusters;
+            const auto num_required_l1_tasks = (hbm_block_idx + 1) * kNumL1Clusters;
+            const uint64_t t0 = drp_now();
+            while (ptx::ld_volatile(workspace.get_l1_task_count_ptr()) < num_required_l1_tasks) {
+                if (drp_now() - t0 > DRP_SPIN_NS) {
+                    if (ptx::get_lane_idx() == 0)
+                        printf("DERPSEEK MegaMoE stuck in the L2 claim-order wait: block %u pool block %u hbm block %u needs %u L1 "
+                               "claims, have %u (h1 %u h2 %u hbm_blocks %u blocks %u waves %u lane %d state %u host claims %u %u)\n",
+                               blockIdx.x, task_info.pool_block_idx, hbm_block_idx, num_required_l1_tasks,
+                               ptx::ld_volatile(workspace.get_l1_task_count_ptr()), drp_h1, drp_h2, drp_hbm_blocks, num_total_m_blocks,
+                               num_sched_l1_waves, (int) drp_is_lane, drp_state,
+                               drp_cnt1 ? ptx::ld_volatile(drp_cnt1) : 0u, drp_cnt2 ? ptx::ld_volatile(drp_cnt2) : 0u);
+                    asm volatile("trap;");
+                }
+            }
+        }
+        return task_info;
     }
 
     CUTLASS_DEVICE void publish_task(const task_info_t& task_info, const uint32_t& lane_idx) {
@@ -592,49 +689,55 @@ struct MegaMoEScheduler {
 
         // Shared L2 tasks go before the routed tasks if one wave fits the dispatch gap, else at the tail
         constexpr uint32_t kNumSharedL2Clusters = SHARED_L2_SHAPE_N / BLOCK_N / 2;
+        constexpr uint32_t kNumSharedL1Clusters = SHARED_L1_SHAPE_N / BLOCK_N / 2;
+        const uint32_t num_shared_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
         // Decode: fill the final routed wave with shared L2 instead of parking the first wave on its L1.
-        const bool shared_l2_tail = kHasShared && fd_counts != nullptr && BLOCK_M == 16 && num_tokens <= 16;
-        const bool is_shared_l2_early = not shared_l2_tail && math::ceil_div(num_tokens, BLOCK_M) * kNumSharedL2Clusters <= kNumSMs / 2;
+        const bool shared_l2_tail = kHasShared && fd_counts != nullptr && BLOCK_M == 16 && num_tokens <= 32;
+        const bool is_shared_l2_early = not shared_l2_tail && num_shared_m_blocks * kNumSharedL2Clusters <= kNumSMs / 2;
         const bool early_shared_weights = kHasShared and kNumRanks == 1 and
-            fd_counts != nullptr and BLOCK_M == 16 and num_tokens <= 16;
+            fd_counts != nullptr and BLOCK_M == 16 and num_tokens <= 32 and
+            ((kNumExpertsPerRank % 256 != 0) or num_tokens <= 16) and
+            num_shared_m_blocks * kNumSharedL1Clusters <= (kNumSMs / 2 - drp_lane_n);
         if (early_shared_weights) {
             // Static, unique shared-L1 ownership avoids touching an old call's
             // global counters before the predecessor/alias lifetime join.
-            constexpr uint32_t shared_clusters = SHARED_L1_SHAPE_N / BLOCK_N / 2;
             const uint32_t cluster = blockIdx.x / 2;
-            static_assert(shared_clusters <= kNumSMs / 2,
+            static_assert(kNumSharedL1Clusters <= kNumSMs / 2,
                           "early shared L1 must fit one resident cluster wave");
-            if (cluster < shared_clusters) {
+            if (cluster < num_shared_m_blocks * kNumSharedL1Clusters) {
+                const uint32_t m_block_idx = cluster / kNumSharedL1Clusters;
+                const uint32_t n_cluster_idx = cluster % kNumSharedL1Clusters;
+                const uint32_t valid_m = cute::min(num_tokens - m_block_idx * BLOCK_M, BLOCK_M);
                 task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
-                publish_task(task_info_t(BlockPhase::SharedLinear1, 0, 0, cluster,
-                    0, num_tokens, uint32_t(SHARED_L1_SHAPE_N), uint32_t(SHARED_L1_SHAPE_K)), lane_idx);
+                publish_task(task_info_t(BlockPhase::SharedLinear1, 0, m_block_idx, n_cluster_idx,
+                    m_block_idx, valid_m, uint32_t(SHARED_L1_SHAPE_N), uint32_t(SHARED_L1_SHAPE_K)), lane_idx);
             }
             // No input-dependent metadata or global workspace was read above.
             dependency_wait();  // dsv41 R1
         }
         if (fd_counts != nullptr) {
             // Fast dispatch: the routed counts are already known, so the first wave can be spread fairly
-            fetch_expert_recv_count();
-            const uint32_t n_m = math::ceil_div(num_tokens, BLOCK_M);
-            fair_s1 = kHasShared and not early_shared_weights ? n_m * (SHARED_L1_SHAPE_N / BLOCK_N / 2) : 0u;
+            fetch_expert_recv_count(false, true);
+            const uint32_t n_m = num_shared_m_blocks;
+            fair_s1 = kHasShared and not early_shared_weights ? n_m * kNumSharedL1Clusters : 0u;
             fair_s2 = (kHasShared and is_shared_l2_early) ? n_m * kNumSharedL2Clusters : 0u;
-            fair_r1 = num_total_m_blocks * kNumL1Clusters;
-            fair_r2 = num_total_m_blocks * kNumL2Clusters;
             fair_on = true;
         }
         if constexpr (kHasShared) {
-            // Shared expert L1 tasks do not depend on dispatch.
-            if (not early_shared_weights)
+            // Shared expert L1 tasks do not depend on dispatch; when host lane is active,
+            // keep host-lane clusters focused on cold C2C tasks starting at t = 0.
+            const bool skip_early_shared_on_lane = drp_h1 != 0 and drp_is_lane;
+            if (not early_shared_weights and not skip_early_shared_on_lane)
                 shared_mainloop<BlockPhase::SharedLinear1, SHARED_L1_SHAPE_N, SHARED_L1_SHAPE_K>(
                     num_tokens, lane_idx, workspace.get_shared_l1_task_count_ptr());
-            if (is_shared_l2_early)
+            if (is_shared_l2_early and not skip_early_shared_on_lane)
                 shared_mainloop<BlockPhase::SharedLinear2, SHARED_L2_SHAPE_N, SHARED_L2_SHAPE_K>(
                     num_tokens, lane_idx, workspace.get_shared_l2_task_count_ptr());
         }
 
-        // Wait dispatch's results (dsv41 E1: under fast dispatch the fetch above already waited for the ready flag; the
-        // shared tasks published since may have reached the epilogue, whose smem_d holds the flag above T = 16)
-        fetch_expert_recv_count(fd_counts != nullptr);
+        // Wait dispatch's results when fast dispatch is off (fast dispatch already fetched and configured host lane above).
+        if (fd_counts == nullptr)
+            fetch_expert_recv_count(false, true);
 
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:
         // `get_next_task()` advances global task counters and must not run before the

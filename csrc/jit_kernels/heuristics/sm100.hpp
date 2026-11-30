@@ -272,15 +272,22 @@ struct SM100ArchSpec {
         return {num_waves, last_wave_util, 0, layout};
     }
 
-    // A regular comparator
+    // A regular comparator (strict weak ordering)
     static bool compare(const LayoutInfo& a, const LayoutInfo& b) {
+        // Penalize 2-CTA clusters that suffer a tiny final wave tail (<= 4 blocks across the grid)
+        // when a 1-CTA layout achieves fewer waves, better last-wave utilization, or fewer tail blocks.
+        const bool a_has_cluster_tail = a.layout.get_cluster_size() > 1 and a.num_waves > 1 and a.last_wave_util <= 4;
+        const bool b_has_cluster_tail = b.layout.get_cluster_size() > 1 and b.num_waves > 1 and b.last_wave_util <= 4;
+
         // Single wave is always better
         if ((a.num_waves == 1 or b.num_waves == 1) and a.num_waves != b.num_waves)
             return a.num_waves < b.num_waves;
 
-        // Doing multicast is better
-        if (a.layout.get_cluster_size() != b.layout.get_cluster_size())
-            return a.layout.get_cluster_size() > b.layout.get_cluster_size();
+        // Doing multicast is better unless a 2-CTA layout has a severe wave tail (<= 4 blocks)
+        const int a_effective_cluster = a_has_cluster_tail ? 1 : a.layout.get_cluster_size();
+        const int b_effective_cluster = b_has_cluster_tail ? 1 : b.layout.get_cluster_size();
+        if (a_effective_cluster != b_effective_cluster)
+            return a_effective_cluster > b_effective_cluster;
 
         // Smaller number of waves is better
         if (a.num_waves != b.num_waves)
@@ -289,6 +296,10 @@ struct SM100ArchSpec {
         // Larger last wave utilization is better
         if (a.last_wave_util != b.last_wave_util)
             return a.last_wave_util > b.last_wave_util;
+
+        // Prefer 1-CTA over a 2-CTA layout with a severe wave tail when waves and tail size tie
+        if (a_has_cluster_tail != b_has_cluster_tail)
+            return not a_has_cluster_tail;
 
         // More stages is better
         // Same block M, smaller block N is better

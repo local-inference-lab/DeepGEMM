@@ -106,6 +106,10 @@ static void sm100_mega_mhc(
         .y_shared_sf_stride_word = y_shared_sf.has_value() ? y_shared_sf->stride(1) : 0,
     };
 
+    const int num_m_blocks = static_cast<int>(mhc_layout::Workspace<>::get_num_m_blocks(static_cast<uint32_t>(num_tokens)));
+    const int num_ctas = std::min(num_sms, num_m_blocks * num_splits);
+    DG_HOST_ASSERT(num_ctas > 0);
+
     // Compile
     const auto kernel = jit->compile("sm100_mega_mhc", std::format(R"(
 #include <deep_gemm/impls/sm100_mega_mhc.cuh>
@@ -119,7 +123,7 @@ static void __instantiate_kernel() {{
     >);
 }};
 )",
-        hidden, num_splits, num_sms,
+        hidden, num_splits, num_ctas,
         mix_args.new_prev_mix != nullptr,
         store_bf16,
         norm_args.y_fp8 != nullptr,
@@ -129,8 +133,9 @@ static void __instantiate_kernel() {{
     jit->launch(
         kernel, {
             .num_smem_bytes = smem_size,
-            .grid_dim = dim3(num_sms, 1, 1),
+            .grid_dim = dim3(num_ctas, 1, 1),
             .block_dim = dim3(mhc_layout::kNumThreads, 1, 1),
+            .enable_pdl = runtime->get_pdl(),
         },
         tensor_map_residual,
         tensor_map_x,
