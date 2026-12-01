@@ -261,10 +261,9 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
             cute::tma_store_arrive();
         }
 
-        // Deallocate tensor memory by warp 1
-        // NOTES: warp 0 is waiting TMA store
-        if (warp_idx == 1)
-            cute::TMEM::Allocator1Sm().free(0, kNumTmemCols);
+        // Drain TMA store before CTA-wide PREEXIT signal
+        if (warp_idx == 0 and cute::elect_one_sync())
+            cute::tma_store_wait<0>();
     } else {
         DG_STATIC_ASSERT(BLOCK_M == 64, "Invalid block M");
         DG_STATIC_ASSERT(kNumCastAndReduceThreads == 128, "Invalid cast-and-reduce threads");
@@ -340,6 +339,12 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
                 sqr_sum[m_offset + m_idx] = reduced_sum;
         }
     }
+
+    __syncthreads();
+    if (warp_idx == 0 and cute::elect_one_sync())
+        cudaTriggerProgrammaticLaunchCompletion();
+    if (warp_idx == 1)
+        cute::TMEM::Allocator1Sm().free(0, kNumTmemCols);
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)
         DG_DEVICE_ASSERT(false and "This kernel only support sm_100f");

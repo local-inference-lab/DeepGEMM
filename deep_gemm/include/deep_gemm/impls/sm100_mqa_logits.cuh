@@ -528,6 +528,8 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
         }
 
         cutlass::arch::NamedBarrier(kNumMathThreads, 0).sync();
+        if (warp_idx == 0 and cute::elect_one_sync())
+            cudaTriggerProgrammaticLaunchCompletion();
         if (warp_idx == 0)
             cute::TMEM::Allocator1Sm().free(0, kNumTmemCols);
     }

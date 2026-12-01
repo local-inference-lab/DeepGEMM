@@ -201,8 +201,49 @@ __device__ __align__(128) cute::TmaDescriptor desc[kMaxSMs * 2 * kMaxVariants];
 
 namespace derpseek_host {
 constexpr uint32_t kMaxSMs = 160;
-constexpr int kMagic = 0x53505244;       // "DRPS" (static host-first rows)
-constexpr int kMagicIndir = 0x49505244;  // "DRPI" (dynamic slot-map indirection + epoch RCU)
+constexpr int kMagic = 0x53505244;         // "DRPS" (static host-first rows)
+constexpr int kMagicIndir = 0x49505244;    // "DRPI" (dynamic slot-map indirection + epoch RCU)
+constexpr int kMagicCsf = 0x43535244;      // "DRSC" (static host-first + inline 1-bit CSF scales)
+constexpr int kMagicIndirCsf = 0x43495244; // "DRIC" (dynamic slot-map indirection + inline 1-bit CSF scales)
+constexpr int kMagicHbmCsf = 0x48435244;   // "DRCH" (all-HBM + inline 1-bit CSF scales)
+struct alignas(64) CsfLayerDescriptor {
+    const uint8_t*  l1_packets;   // [E * (L1_N/128), 272 + (L1_K/128)*64] 16B-aligned per-N-tile packets
+    const uint32_t* l1_overflow;  // 16B-aligned overflow exception records for tiles with >64 exceptions
+    const uint8_t*  l2_packets;   // [E * (L2_N/128), 272 + (L2_K/128)*64] 16B-aligned per-N-tile packets
+    const uint32_t* l2_overflow;  // 16B-aligned overflow exception records for tiles with >64 exceptions
+    uint64_t reserved[4];
+};
+__device__ __noinline__ uint32_t csf_patch_exceptions_slow(
+    uint8_t* sfb_u8,
+    const uint32_t* smem_inline,
+    const uint32_t* smem_ovf,
+    const uint32_t* gmem_ovf,
+    uint32_t exc_pos,
+    uint32_t exc_count,
+    uint32_t k_block_idx,
+    uint32_t lane) {
+    uint32_t mask = 0u;
+    do {
+        const uint32_t idx = exc_pos + lane;
+        uint32_t rec = 0xFF000000u;
+        if (idx < exc_count) {
+            if (idx < 64u) {
+                rec = smem_inline[idx];
+            } else if (idx < 320u) {
+                rec = smem_ovf[idx - 64u];
+            } else {
+                rec = gmem_ovf[idx - 64u];
+            }
+        }
+        const bool hit = ((rec >> 24) == k_block_idx);
+        mask = __ballot_sync(0xffffffffu, hit);
+        if (hit) {
+            sfb_u8[rec & 0x1FFu] = static_cast<uint8_t>((rec >> 16) & 0xFFu);
+        }
+        exc_pos += __popc(mask);
+    } while (mask == 0xffffffffu);
+    return exc_pos;
+}
 __device__ __align__(128) cute::TmaDescriptor desc[kMaxSMs * 4];
 }  // namespace derpseek_host
 
@@ -227,6 +268,7 @@ template <
     bool kFastMath,
     typename weight_dtype_t,
     bool kSharedFirst = false,
+    bool kUseCsfScales = false,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -289,12 +331,14 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
         cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
         cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_l1_weights_sf);
+        if constexpr (not kUseCsfScales)
+            cute::prefetch_tma_descriptor(&tensor_map_l1_weights_sf);
         cute::prefetch_tma_descriptor(&tensor_map_l1_output);
         cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
         cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
         cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_l2_weights_sf);
+        if constexpr (not kUseCsfScales)
+            cute::prefetch_tma_descriptor(&tensor_map_l2_weights_sf);
         cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts);
         cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts_sf);
         cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights);
@@ -306,14 +350,17 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights_sf);
     }
 
-    // Derpseek exact Grace tier: the control block (see derpseek_host). With static kMagic, per-row token counts go to
-    // words 16..; with dynamic kMagicIndir, words 16.. hold the read-only snapshotted active_slot_map[0..kNumExperts-1]
-    // (< 0 reads canonical HOST_NUMA row, >= 0 reads HBM pool slot) and uint64[6] holds the layer_epoch pointer.
+    // Derpseek exact Grace tier: the control block (see derpseek_host). With static kMagic/kMagicCsf, per-row token
+    // counts go to words 16..; with dynamic kMagicIndir/kMagicIndirCsf, words 16.. hold the read-only snapshotted
+    // active_slot_map[0..kNumExperts-1] (< 0 reads canonical HOST_NUMA row, >= 0 reads HBM pool slot) and uint64[6]
+    // holds the layer_epoch pointer. With kUseCsfScales, uint64[2] (control words 4..5) holds CsfLayerDescriptor*.
     const int drp_magic = cumulative_local_expert_recv_stats != nullptr ? __ldg(cumulative_local_expert_recv_stats) : 0;
-    const bool drp_indir = drp_magic == derpseek_host::kMagicIndir;
-    const bool drp_host = drp_magic == derpseek_host::kMagic or drp_indir;
-    const uint32_t drp_num_host = (drp_magic == derpseek_host::kMagic) ? static_cast<uint32_t>(__ldg(cumulative_local_expert_recv_stats + 1)) : 0u;
-    int* const drp_recv_stats = drp_indir ? nullptr : (drp_host ? cumulative_local_expert_recv_stats + 16 : cumulative_local_expert_recv_stats);
+    const bool drp_indir = drp_magic == derpseek_host::kMagicIndir or drp_magic == derpseek_host::kMagicIndirCsf;
+    const bool drp_static = drp_magic == derpseek_host::kMagic or drp_magic == derpseek_host::kMagicCsf;
+    const bool drp_hbm_csf = drp_magic == derpseek_host::kMagicHbmCsf;
+    const bool drp_host = drp_static or drp_indir;
+    const uint32_t drp_num_host = drp_static ? static_cast<uint32_t>(__ldg(cumulative_local_expert_recv_stats + 1)) : 0u;
+    int* const drp_recv_stats = (drp_indir or drp_hbm_csf) ? nullptr : (drp_host ? cumulative_local_expert_recv_stats + 16 : cumulative_local_expert_recv_stats);
 
     // Workspaces and Buffer
     const auto buffer = layout::MegaMoEBuffer(
@@ -390,6 +437,11 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
 
+    constexpr uint32_t kCsfMaxKBlocks = (L1_SHAPE_K > L2_SHAPE_K ? L1_SHAPE_K : L2_SHAPE_K) / BLOCK_K;
+    constexpr uint32_t kCsfInlineExc = 64u;
+    constexpr uint32_t kCsfMaxPktBytes = 128u + kCsfMaxKBlocks * 64u + 16u + kCsfInlineExc * 4u;
+    constexpr uint32_t kCsfMaxSmemOvf = 256u;
+
     struct SharedStorage {
         alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
         alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumBytesPerPull];
@@ -411,8 +463,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         Barrier combine_barriers[kNumEpilogueWarps * 2];
         Barrier task_info_full_barriers[kNumScheduleStages];
         Barrier task_info_empty_barriers[kNumScheduleStages];
+        Barrier drp_slot_map_barrier;
         uint32_t tmem_ptr_in_smem;
+        alignas(16) int32_t drp_slot_map[kNumExpertsPerRank];
+        alignas(16) uint8_t smem_csf_pkt[kUseCsfScales ? kCsfMaxPktBytes : 1u];
+        alignas(16) uint32_t smem_csf_ovf[kUseCsfScales ? kCsfMaxSmemOvf : 1u];
     };
+    DG_STATIC_ASSERT(sizeof(SharedStorage) <= 232448, "Too much shared memory used");
     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, dispatch_barriers);
     SharedStorage &shared_storage = *reinterpret_cast<SharedStorage*>(smem_buffer);
     // W6 peer3 fold done hint: [0..1] the epilogue's %gridid once it reaches the cleanup barrier, [2] seen
@@ -482,6 +539,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 shared_storage.task_info_full_barriers[i].init(1);
                 shared_storage.task_info_empty_barriers[i].init(kNumScheduleConsumerThreads);
             }
+            shared_storage.drp_slot_map_barrier.init(1);
         }
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 3) {
@@ -601,6 +659,39 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         const bool w6p3_armed_d = kNumRanks == 1 and w6p3_ctl->seg != 0 and w6p3::ld_volatile_s8(w6p3_ctl->has) != -1;
         const bool w6p3_armed_sm0 = w6p3_armed_d and sm_idx == 0;
         const bool w6p3_hint_d = w6p3_armed_d and w6p3_ctl->hint != 0;
+
+        // DRPI: mirror active_slot_map[0..kNumExpertsPerRank-1] into CTA SMEM once (vectorized int4, L2-coherent).
+        if (drp_indir) {
+            const int32_t* const src = cumulative_local_expert_recv_stats + 16;
+            if constexpr ((kNumExpertsPerRank % 4) == 0) {
+                if ((reinterpret_cast<uintptr_t>(src) & 0xfu) == 0u) {
+                    for (uint32_t i = thread_idx; i < kNumExpertsPerRank / 4; i += kNumDispatchThreads) {
+                        int4 v;
+                        asm volatile("ld.global.cg.v4.s32 {%0,%1,%2,%3}, [%4];"
+                                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                     : "l"(src + i * 4));
+                        reinterpret_cast<int4*>(shared_storage.drp_slot_map)[i] = v;
+                    }
+                } else {
+                    for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumDispatchThreads) {
+                        int32_t v;
+                        asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(src + i));
+                        shared_storage.drp_slot_map[i] = v;
+                    }
+                }
+            } else {
+                for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumDispatchThreads) {
+                    int32_t v;
+                    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(src + i));
+                    shared_storage.drp_slot_map[i] = v;
+                }
+            }
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            if (thread_idx == 0) {
+                ptx::fence_acq_rel_cta();
+                shared_storage.drp_slot_map_barrier.arrive();
+            }
+        }
 
         // Dispatch warps
         DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
@@ -1169,25 +1260,55 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             DG_STATIC_ASSERT(kNumSMs <= derpseek_host::kMaxSMs, "Invalid Derpseek host-map table");
             DG_STATIC_ASSERT(sizeof(cute::TmaDescriptor) == 128, "Invalid tensor map size");
             const uint32_t lane = ptx::get_lane_idx();
-            #pragma unroll 1
-            for (uint32_t v = 0; v < 4; ++ v) {
-                const auto src = reinterpret_cast<const uint32_t*>(v == 0 ? &tensor_map_l1_weights : v == 1 ? &tensor_map_l1_weights_sf :
-                                                                   v == 2 ? &tensor_map_l2_weights : &tensor_map_l2_weights_sf);
-                reinterpret_cast<uint32_t*>(drp_desc + v)[lane] = src[lane];
+            if constexpr (kUseCsfScales) {
+                // Only clone L1 and L2 weight descriptors (slots 0 and 2); routed scales come from inline 1-bit CSF.
+                reinterpret_cast<uint32_t*>(drp_desc + 0)[lane] = reinterpret_cast<const uint32_t*>(&tensor_map_l1_weights)[lane];
+                reinterpret_cast<uint32_t*>(drp_desc + 2)[lane] = reinterpret_cast<const uint32_t*>(&tensor_map_l2_weights)[lane];
+                __syncwarp();
+                if (lane == 0u or lane == 2u) {
+                    const uint64_t base = reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats + 2)[lane];
+                    asm volatile("tensormap.replace.tile.global_address.global.b1024.b64 [%0], %1;"
+                                 :: "l"(reinterpret_cast<uint64_t>(drp_desc + lane)), "l"(base) : "memory");
+                }
+                __syncwarp();
+                ptx::tensor_map_release_gpu();
+                if (lane == 0u or lane == 2u)
+                    ptx::tensor_map_acquire_gpu(drp_desc + lane);
+                __syncwarp();
+            } else {
+                #pragma unroll 1
+                for (uint32_t v = 0; v < 4; ++ v) {
+                    const auto src = reinterpret_cast<const uint32_t*>(v == 0 ? &tensor_map_l1_weights : v == 1 ? &tensor_map_l1_weights_sf :
+                                                                       v == 2 ? &tensor_map_l2_weights : &tensor_map_l2_weights_sf);
+                    reinterpret_cast<uint32_t*>(drp_desc + v)[lane] = src[lane];
+                }
+                __syncwarp();
+                if (lane < 4) {
+                    const uint64_t base = reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats + 2)[lane];
+                    asm volatile("tensormap.replace.tile.global_address.global.b1024.b64 [%0], %1;"
+                                 :: "l"(reinterpret_cast<uint64_t>(drp_desc + lane)), "l"(base) : "memory");
+                }
+                __syncwarp();
+                ptx::tensor_map_release_gpu();
+                if (lane < 4)
+                    ptx::tensor_map_acquire_gpu(drp_desc + lane);
+                __syncwarp();
             }
-            __syncwarp();
-            if (lane < 4) {
-                const uint64_t base = reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats + 2)[lane];
-                asm volatile("tensormap.replace.tile.global_address.global.b1024.b64 [%0], %1;"
-                             :: "l"(reinterpret_cast<uint64_t>(drp_desc + lane)), "l"(base) : "memory");
-            }
-            __syncwarp();
-            ptx::tensor_map_release_gpu();
-            if (lane < 4)
-                ptx::tensor_map_acquire_gpu(drp_desc + lane);
-            __syncwarp();
+        }
+        const uint8_t*  csf_l1_packets  = nullptr;
+        const uint32_t* csf_l1_overflow = nullptr;
+        const uint8_t*  csf_l2_packets  = nullptr;
+        const uint32_t* csf_l2_overflow = nullptr;
+        if constexpr (kUseCsfScales) {
+            const auto* const csf_desc = reinterpret_cast<const derpseek_host::CsfLayerDescriptor*>(
+                reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats)[2]);
+            csf_l1_packets  = csf_desc->l1_packets;
+            csf_l1_overflow = csf_desc->l1_overflow;
+            csf_l2_packets  = csf_desc->l2_packets;
+            csf_l2_overflow = csf_desc->l2_overflow;
         }
         task_info_t task_info;
+        bool drp_slot_map_ready = false;
         while (scheduler.get_next_task(task_info)) {
             if (allt_head and not task_info.is_shared())
                 task_info.valid_m = num_tokens;
@@ -1195,11 +1316,11 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             uint32_t drp_expert_idx = task_info.local_expert_idx;
             if (drp_host and not task_info.is_shared()) {
                 if (drp_indir) {
-                    int32_t mapped_slot = -1;
-                    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
-                                 : "=r"(mapped_slot)
-                                 : "l"(cumulative_local_expert_recv_stats + 16 + task_info.local_expert_idx)
-                                 : "memory");
+                    if (not drp_slot_map_ready) {
+                        shared_storage.drp_slot_map_barrier.wait(0);
+                        drp_slot_map_ready = true;
+                    }
+                    const int32_t mapped_slot = shared_storage.drp_slot_map[task_info.local_expert_idx];
                     drp_row = mapped_slot < 0;
                     drp_expert_idx = drp_row
                         ? (mapped_slot <= -2 ? static_cast<uint32_t>(-mapped_slot - 2) : task_info.local_expert_idx)
@@ -1225,6 +1346,191 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             const auto shape_sfb_k = math::ceil_div(shape_k, kGranK * 4u);
             const auto n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             const auto num_k_blocks = math::ceil_div(shape_k, BLOCK_K);
+
+            if constexpr (kUseCsfScales) {
+                if (not task_info.is_shared()) {
+                    DG_STATIC_ASSERT(BLOCK_N == 128 and BLOCK_K == 128, "Inline 1-bit CSF requires BLOCK_N=128 and BLOCK_K=128");
+                    DG_STATIC_ASSERT(L1_SHAPE_K / BLOCK_K <= 64 and L2_SHAPE_K / BLOCK_K <= 64, "Inline 1-bit CSF requires <= 64 K-blocks");
+                    const uint32_t lane = ptx::get_lane_idx();
+                    const bool is_l1 = (task_info.block_phase == sched::tiered::BlockPhase::Linear1);
+                    const uint8_t*  const pkts_all = is_l1 ? csf_l1_packets  : csf_l2_packets;
+                    const uint32_t* const ovf_all  = is_l1 ? csf_l1_overflow : csf_l2_overflow;
+                    const uint32_t csf_n_tiles = shape_n / 128u;
+                    const uint32_t csf_ntile = task_info.local_expert_idx * csf_n_tiles + n_block_idx;
+                    const uint32_t hdr_off = 128u + num_k_blocks * 64u;
+                    const uint32_t pkt_bytes = hdr_off + 16u + kCsfInlineExc * 4u;
+                    // Parallel warp-coalesced uint4 copy of entire N-tile CSF packet into SMEM (bypasses TMA FIFO queue!).
+                    const uint4* const src_u4 = reinterpret_cast<const uint4*>(
+                        pkts_all + static_cast<uint64_t>(csf_ntile) * pkt_bytes);
+                    uint4* const dst_u4 = reinterpret_cast<uint4*>(shared_storage.smem_csf_pkt);
+                    const uint32_t num_u4 = pkt_bytes >> 4;
+                    const uint4 v0 = (lane       < num_u4) ? src_u4[lane      ] : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v1 = (lane +  32 < num_u4) ? src_u4[lane +  32] : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v2 = (lane +  64 < num_u4) ? src_u4[lane +  64] : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v3 = (lane +  96 < num_u4) ? src_u4[lane +  96] : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v4 = (lane + 128 < num_u4) ? src_u4[lane + 128] : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v5 = (lane + 160 < num_u4) ? src_u4[lane + 160] : make_uint4(0u, 0u, 0u, 0u);
+                    if (lane       < num_u4) dst_u4[lane      ] = v0;
+                    if (lane +  32 < num_u4) dst_u4[lane +  32] = v1;
+                    if (lane +  64 < num_u4) dst_u4[lane +  64] = v2;
+                    if (lane +  96 < num_u4) dst_u4[lane +  96] = v3;
+                    if (lane + 128 < num_u4) dst_u4[lane + 128] = v4;
+                    if (lane + 160 < num_u4) dst_u4[lane + 160] = v5;
+                    #pragma unroll 1
+                    for (uint32_t i = lane + 192u; i < num_u4; i += 32u) {
+                        dst_u4[i] = src_u4[i];
+                    }
+                    __syncwarp();
+                    const uint32_t csf_base4 = reinterpret_cast<const uint32_t*>(shared_storage.smem_csf_pkt)[lane];
+                    const uint32_t csf_base_b0 = ((csf_base4      ) & 0xFFu) * 0x01010101u;
+                    const uint32_t csf_base_b1 = ((csf_base4 >>  8) & 0xFFu) * 0x01010101u;
+                    const uint32_t csf_base_b2 = ((csf_base4 >> 16) & 0xFFu) * 0x01010101u;
+                    const uint32_t csf_base_b3 = ((csf_base4 >> 24) & 0xFFu) * 0x01010101u;
+                    const uint32_t* const hdr32 = reinterpret_cast<const uint32_t*>(shared_storage.smem_csf_pkt + hdr_off);
+                    const uint64_t csf_exc_mask = static_cast<uint64_t>(hdr32[0]) | (static_cast<uint64_t>(hdr32[1]) << 32);
+                    const uint32_t csf_exc_count = hdr32[2];
+                    const uint32_t ovf_off = hdr32[3];
+                    const uint16_t* const smem_csf_bits = reinterpret_cast<const uint16_t*>(shared_storage.smem_csf_pkt + 128u);
+                    const uint32_t* const smem_csf_inline = hdr32 + 4u;
+                    const uint32_t* const gmem_csf_ovf = ovf_all + ovf_off;
+                    const uint32_t n_idx = drp_expert_idx * shape_n + n_block_idx * BLOCK_N;
+                    constexpr uint32_t kNumWeightBytes = sizeof(SharedStorage::smem_b[0]) * 2 /
+                        (kIsWeightFP8 ? 1 : 2);
+                    uint32_t csf_exc_pos = 0u;
+
+                    if (csf_exc_count <= kCsfInlineExc) {
+                        // Fast path (99.2% of L1 tiles, 100.0% of L2 tiles): pure SMEM, batch 2 K-blocks per fence!
+                        // Safe for any kNumStages >= 2: empty_barriers[stage1] depends on (k+1 - kNumStages) < k.
+                        auto decode_one = [&](uint32_t kb, uint32_t stg) {
+                            const uint32_t bits16 = static_cast<uint32_t>(smem_csf_bits[kb * 32u + lane]);
+                            const uint32_t p0 = csf_base_b0 + ((((bits16      ) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            const uint32_t p1 = csf_base_b1 + ((((bits16 >>  4) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            const uint32_t p2 = csf_base_b2 + ((((bits16 >>  8) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            const uint32_t p3 = csf_base_b3 + ((((bits16 >> 12) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            uint32_t* const sfb_u32 = shared_storage.smem_sfb[stg];
+                            *reinterpret_cast<uint4*>(sfb_u32 + lane * 4u) = make_uint4(p0, p1, p2, p3);
+                            if ((csf_exc_mask >> kb) & 1ull) {
+                                __syncwarp();
+                                uint8_t* const sfb_u8 = reinterpret_cast<uint8_t*>(sfb_u32);
+                                const uint32_t idx = csf_exc_pos + lane;
+                                const uint32_t rec = (idx < csf_exc_count) ? smem_csf_inline[idx] : 0xFF000000u;
+                                const bool hit = ((rec >> 24) == kb);
+                                const uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                                if (hit)
+                                    sfb_u8[rec & 0x1FFu] = static_cast<uint8_t>((rec >> 16) & 0xFFu);
+                                csf_exc_pos += __popc(mask);
+                                if (mask == 0xffffffffu) {
+                                    const uint32_t idx2 = csf_exc_pos + lane;
+                                    const uint32_t rec2 = (idx2 < csf_exc_count) ? smem_csf_inline[idx2] : 0xFF000000u;
+                                    const bool hit2 = ((rec2 >> 24) == kb);
+                                    const uint32_t mask2 = __ballot_sync(0xffffffffu, hit2);
+                                    if (hit2)
+                                        sfb_u8[rec2 & 0x1FFu] = static_cast<uint8_t>((rec2 >> 16) & 0xFFu);
+                                    csf_exc_pos += __popc(mask2);
+                                }
+                            }
+                        };
+                        auto issue_b = [&](uint32_t kb, uint32_t stg, bool ef) {
+                            const uint32_t k_idx = kb * BLOCK_K;
+                            if (ef) {
+                                constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
+                                tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, false, kEvictFirst>(
+                                    tensor_map_b_ptr, &shared_storage.full_barriers[stg], shared_storage.smem_b[stg], k_idx, n_idx, 2);
+                            } else {
+                                tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t>(
+                                    tensor_map_b_ptr, &shared_storage.full_barriers[stg], shared_storage.smem_b[stg], k_idx, n_idx, 2);
+                            }
+                            if (is_leader_cta) {
+                                shared_storage.full_barriers[stg].arrive_and_expect_tx(kNumWeightBytes);
+                            } else {
+                                shared_storage.full_barriers[stg].arrive(0u);
+                            }
+                        };
+                        uint32_t k_block_idx = 0u;
+                        #pragma unroll 2
+                        for (; k_block_idx + 1u < num_k_blocks; ) {
+                            const uint32_t kb0 = k_block_idx;
+                            const uint32_t stg0 = stage_idx;
+                            shared_storage.empty_barriers[stg0].wait(phase ^ 1);
+                            decode_one(kb0, stg0);
+                            advance_pipeline(k_block_idx);
+
+                            const uint32_t kb1 = k_block_idx;
+                            const uint32_t stg1 = stage_idx;
+                            shared_storage.empty_barriers[stg1].wait(phase ^ 1);
+                            decode_one(kb1, stg1);
+                            advance_pipeline(k_block_idx);
+
+                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                            __syncwarp();
+                            if (cute::elect_one_sync()) {
+                                issue_b(kb0, stg0, fast_dispatch);
+                                issue_b(kb1, stg1, fast_dispatch);
+                            }
+                            __syncwarp();
+                        }
+                        if (k_block_idx < num_k_blocks) {
+                            shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+                            decode_one(k_block_idx, stage_idx);
+                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                            __syncwarp();
+                            if (cute::elect_one_sync()) {
+                                issue_b(k_block_idx, stage_idx, fast_dispatch);
+                            }
+                            __syncwarp();
+                            advance_pipeline(k_block_idx);
+                        }
+                    } else {
+                        // Rare <0.8% overflow tiles (>64 exceptions): load up to 256 overflow records into SMEM.
+                        const uint32_t ovf_in_smem = cute::min(csf_exc_count - kCsfInlineExc, kCsfMaxSmemOvf);
+                        const uint32_t ovf_u4 = (ovf_in_smem + 3u) >> 2;
+                        const uint4* const ovf_src = reinterpret_cast<const uint4*>(gmem_csf_ovf);
+                        uint4* const ovf_dst = reinterpret_cast<uint4*>(shared_storage.smem_csf_ovf);
+                        const uint4 o0 = (lane      < ovf_u4) ? ovf_src[lane     ] : make_uint4(0u, 0u, 0u, 0u);
+                        const uint4 o1 = (lane + 32 < ovf_u4) ? ovf_src[lane + 32] : make_uint4(0u, 0u, 0u, 0u);
+                        if (lane      < ovf_u4) ovf_dst[lane     ] = o0;
+                        if (lane + 32 < ovf_u4) ovf_dst[lane + 32] = o1;
+                        __syncwarp();
+                        #pragma unroll 1
+                        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                            shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+                            const uint32_t k_idx = k_block_idx * BLOCK_K;
+                            const uint32_t bits16 = static_cast<uint32_t>(smem_csf_bits[k_block_idx * 32u + lane]);
+                            const uint32_t p0 = csf_base_b0 + ((((bits16      ) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            const uint32_t p1 = csf_base_b1 + ((((bits16 >>  4) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            const uint32_t p2 = csf_base_b2 + ((((bits16 >>  8) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            const uint32_t p3 = csf_base_b3 + ((((bits16 >> 12) & 0xFu) * 0x00204081u) & 0x01010101u);
+                            uint32_t* const sfb_u32 = shared_storage.smem_sfb[stage_idx];
+                            *reinterpret_cast<uint4*>(sfb_u32 + lane * 4u) = make_uint4(p0, p1, p2, p3);
+                            if ((csf_exc_mask >> k_block_idx) & 1ull) {
+                                __syncwarp();
+                                csf_exc_pos = derpseek_host::csf_patch_exceptions_slow(
+                                    reinterpret_cast<uint8_t*>(sfb_u32), smem_csf_inline, shared_storage.smem_csf_ovf, gmem_csf_ovf,
+                                    csf_exc_pos, csf_exc_count, k_block_idx, lane);
+                            }
+                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                            __syncwarp();
+                            if (cute::elect_one_sync()) {
+                                if (fast_dispatch) {
+                                    constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
+                                    tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, false, kEvictFirst>(
+                                        tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+                                } else {
+                                    tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t>(
+                                        tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+                                }
+                                if (is_leader_cta) {
+                                    shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(kNumWeightBytes);
+                                } else {
+                                    shared_storage.full_barriers[stage_idx].arrive(0u);
+                                }
+                            }
+                            __syncwarp();
+                        }
+                    }
+                    continue;
+                }
+            }
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
@@ -1421,7 +1727,9 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                                                          : reinterpret_cast<uint32_t*>(cumulative_local_expert_recv_stats + 13);
                     scheduler.use_host_lane(drp_num_host, drp_cnt1, drp_cnt2,
                                             blockIdx.x / 2 >= kNumSMs / 2 - drp_lane, drp_lane,
-                                            drp_indir ? cumulative_local_expert_recv_stats + 16 : nullptr);
+                                            drp_indir ? cumulative_local_expert_recv_stats + 16 : nullptr,
+                                            drp_indir ? shared_storage.drp_slot_map : nullptr,
+                                            drp_indir ? &shared_storage.drp_slot_map_barrier : nullptr);
                 }
             }
             scheduler.mainloop(num_tokens);

@@ -43,12 +43,14 @@ static void sm100_fp8_fp4_mega_moe_tiered(
     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
 
+    const bool use_csf_scales = (l1_weights_sf.numel() == 0 and l2_weights_sf.numel() == 0);
+
     // Heuristics
     const auto config = tiered::get_tiered_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        MmaKind::MXFP8FP4);
+        MmaKind::MXFP8FP4, use_csf_scales);
 
     // Make tensormap
     constexpr int kGranK = 32;
@@ -68,7 +70,8 @@ static void sm100_fp8_fp4_mega_moe_tiered(
                                                         config.block_k, config.load_block_n,
                                                         static_cast<int>(l1_weights.stride(-2)),
                                                         config.swizzle_weights_mode);
-    const auto tensor_map_l1_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
+    const auto tensor_map_l1_weights_sf = use_csf_scales ? tensor_map_l1_acts_sf : make_tma_sf_desc(
+                                                           cute::UMMA::Major::MN, l1_weights_sf,
                                                            intermediate_hidden * 2, hidden,
                                                            config.block_n, kGranK,
                                                            num_experts_per_rank, 0, 0, false,
@@ -96,11 +99,12 @@ static void sm100_fp8_fp4_mega_moe_tiered(
                                                         config.block_k, config.load_block_n,
                                                         static_cast<int>(l2_weights.stride(-2)),
                                                         config.swizzle_weights_mode);
-    const auto tensor_map_l2_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_weights_sf,
+    const auto tensor_map_l2_weights_sf = use_csf_scales ? tensor_map_l2_acts_sf : make_tma_sf_desc(
+                                                           cute::UMMA::Major::MN, l2_weights_sf,
                                                            hidden, intermediate_hidden,
                                                            config.block_n, kGranK,
                                                            num_experts_per_rank, 0, 0, false,
-                                                        sf_smem_outer_dim, static_cast<int>(l2_weights_sf.stride(-1)));
+                                                           sf_smem_outer_dim, static_cast<int>(l2_weights_sf.stride(-1)));
 
     const auto tensor_map_shared_l1_acts = num_shared_experts > 0 ? make_tma_2d_desc(
         shared_l1_acts,
@@ -211,7 +215,7 @@ static void __instantiate_kernel() {{
         to_string(activation_alpha),
         to_string(activation_beta),
         fast_math ? "true" : "false",
-        to_string(l1_weights.scalar_type()) + ", " + (shared_first ? "true" : "false")));
+        to_string(l1_weights.scalar_type()) + ", " + (shared_first ? "true" : "false") + ", " + (use_csf_scales ? "true" : "false")));
 
     // Launch
     jit->launch(

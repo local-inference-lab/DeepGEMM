@@ -559,16 +559,24 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
         }
     }
 
+    // Wait TMA stores before releasing tensor memory and signaling dependent grids
+    if (epilogue_warp_idx == 0 and cute::elect_one_sync())
+        cute::tma_store_wait<0>();
+
+    // Finalize the epilogue before cluster/CTA completion barrier
+    if (epilogue_warp_idx < kNumUMMAStoreThreads / 32)
+        epilogue_operator.finalize();
+
     // TODO: Remove redundant synchronization
     kNumMulticast > 1 ? comm::cluster_sync_with_relaxed_arrive() : __syncthreads();
+
+    // Signal programmatic dependent launches before freeing TMEM
+    if (warp_idx == 0 and cute::elect_one_sync())
+        cudaTriggerProgrammaticLaunchCompletion();
 
     // Deallocate tensor memory
     if (warp_idx == 0)
         Allocator().free(0, kNumTmemCols);
-
-    // Finalize the epilogue while the other warp deallocates tensor memory.
-    if (epilogue_warp_idx < kNumUMMAStoreThreads / 32)
-        epilogue_operator.finalize();
 
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)

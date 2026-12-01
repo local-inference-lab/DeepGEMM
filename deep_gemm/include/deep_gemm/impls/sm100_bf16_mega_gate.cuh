@@ -434,6 +434,9 @@ sm100_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map
     // TODO: Remove redundant synchronization
     kNumMmaCtas > 1 ? comm::cluster_sync_with_relaxed_arrive() : __syncthreads();
 
+    if (warp_idx == 0 and cute::elect_one_sync())
+        cudaTriggerProgrammaticLaunchCompletion();
+
     if (warp_idx == 0)
         Allocator().free(0, kNumTmemCols);
 #else

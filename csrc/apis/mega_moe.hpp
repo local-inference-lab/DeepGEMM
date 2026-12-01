@@ -461,10 +461,16 @@ static void fp8_fp4_mega_moe_tiered(
     DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
 
     constexpr int kGranMN = 1, kGranK = 32;
-    check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
-                    expected_hbm_rows, true, false, torch::kInt);
-    check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
-                    expected_hbm_rows, true, false, torch::kInt);
+    const bool use_csf_scales = (l1_weights_sf.numel() == 0 and l2_weights_sf.numel() == 0);
+    if (use_csf_scales) {
+        DG_HOST_ASSERT(control.has_value());
+        DG_HOST_ASSERT(weight_dtype == kPackedFP4);
+    } else {
+        check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
+                        expected_hbm_rows, true, false, torch::kInt);
+        check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
+                        expected_hbm_rows, true, false, torch::kInt);
+    }
 
     int num_shared_experts = 0, shared_intermediate_hidden = 0;
     torch::Tensor shared_l1_weights, shared_l1_weights_sf, shared_l2_weights, shared_l2_weights_sf;

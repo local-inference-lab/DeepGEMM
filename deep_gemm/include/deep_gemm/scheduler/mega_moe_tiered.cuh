@@ -346,6 +346,8 @@ struct MegaMoEScheduler {
     uint32_t* drp_cnt1 = nullptr;          // host L1 claims; zeroed with the stock counters
     uint32_t* drp_cnt2 = nullptr;          // host L2 claims; zeroed with the stock counters
     const int32_t* drp_slot_map = nullptr; // DRPI active_slot_map (null for DRPS / stock)
+    const int32_t* drp_smem_slot_map = nullptr; // SMEM mirror populated by dispatch warps
+    Barrier* drp_slot_barrier = nullptr;
     bool drp_is_lane = false;
     uint32_t drp_h1 = 0, drp_h2 = 0;       // host L1 / L2 task counts of this call (0: lane off)
     uint32_t drp_hbm_blocks = 0;           // HBM + compact-staged M-blocks when host lane is active
@@ -353,13 +355,17 @@ struct MegaMoEScheduler {
     uint32_t drp_lane_n = 0;               // lane clusters
     CUTLASS_DEVICE void use_host_lane(const uint32_t num_host, uint32_t* cnt1, uint32_t* cnt2,
                                       const bool is_lane, const uint32_t lane_n,
-                                      const int32_t* slot_map = nullptr) {
+                                      const int32_t* slot_map = nullptr,
+                                      const int32_t* smem_slot_map = nullptr,
+                                      Barrier* slot_barrier = nullptr) {
         drp_num_host = num_host;
         drp_cnt1 = cnt1;
         drp_cnt2 = cnt2;
         drp_is_lane = is_lane;
         drp_lane_n = lane_n;
         drp_slot_map = slot_map;
+        drp_smem_slot_map = smem_slot_map;
+        drp_slot_barrier = slot_barrier;
     }
 
     // Fair first wave (fast-dispatch calls): shared task totals and count of valid publishes by this scheduler.
@@ -455,7 +461,9 @@ struct MegaMoEScheduler {
         drp_state = 2;
         if (setup_host_lane and drp_cnt1 != nullptr and drp_cnt2 != nullptr and
             fd_counts != nullptr and num_total_m_blocks <= kNumRingBlocks and
-            (drp_slot_map != nullptr or drp_num_host != 0)) {
+            (drp_smem_slot_map != nullptr or drp_slot_map != nullptr or drp_num_host != 0)) {
+            if (drp_smem_slot_map != nullptr and drp_slot_barrier != nullptr)
+                drp_slot_barrier->wait(0);
             uint32_t cold_blocks = 0;
             const uint32_t lane_idx = ptx::get_lane_idx();
             #pragma unroll
@@ -464,7 +472,10 @@ struct MegaMoEScheduler {
                 const uint32_t tok = stored_num_tokens_per_expert[i] & ~kColdExpertBit;
                 bool is_cold = false;
                 if (expert_idx < kNumExpertsPerRank and tok > 0u) {
-                    if (drp_slot_map != nullptr) {
+                    if (drp_smem_slot_map != nullptr) {
+                        // Dispatch warps already materialized active_slot_map into CTA SMEM after dep_wait.
+                        is_cold = (drp_smem_slot_map[expert_idx] == -1);
+                    } else if (drp_slot_map != nullptr) {
                         int32_t mapped_slot = -1;
                         asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
                                      : "=r"(mapped_slot)
@@ -486,16 +497,21 @@ struct MegaMoEScheduler {
                 drp_h2 = host_blocks * kNumL2Clusters;
                 drp_hbm_blocks = num_total_m_blocks - host_blocks;
                 drp_state = drp_is_lane ? 0u : 2u;
+            } else {
+                // Zero cold C2C blocks: release all lane clusters and keep single-pass unfiltered scheduling.
+                drp_lane_n = 0u;
+                drp_is_lane = false;
             }
         }
     }
 
-    CUTLASS_DEVICE task_info_t create_task(const BlockPhase& block_phase,
-                                        const uint32_t& task_idx,
-                                        const uint32_t& num_clusters,
-                                        const uint32_t& shape_n,
-                                        const uint32_t& shape_k,
-                                        const int filter_mode = -1) const {
+    template <bool kHasFilter>
+    CUTLASS_DEVICE task_info_t create_task_impl(const BlockPhase& block_phase,
+                                                const uint32_t& task_idx,
+                                                const uint32_t& num_clusters,
+                                                const uint32_t& shape_n,
+                                                const uint32_t& shape_k,
+                                                const int filter_mode = -1) const {
         const uint32_t lane_idx = ptx::get_lane_idx();
         const uint32_t m_block_idx = task_idx / num_clusters;
         const uint32_t n_cluster_idx = task_idx % num_clusters;
@@ -508,14 +524,14 @@ struct MegaMoEScheduler {
             // Reduce whether task falls in the expert (while keeping canonical pool_block_idx)
             const uint32_t expert_idx = i * 32 + lane_idx;
             const uint32_t raw = stored_num_tokens_per_expert[i];
-            const bool is_cold = (raw & kColdExpertBit) != 0u;
-            const uint32_t num_tokens = raw & ~kColdExpertBit;
+            const bool is_cold = kHasFilter and ((raw & kColdExpertBit) != 0u);
+            const uint32_t num_tokens = kHasFilter ? (raw & ~kColdExpertBit) : raw;
             const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
-            const bool matches = (filter_mode < 0) or (is_cold == (filter_mode > 0));
+            const bool matches = (not kHasFilter) or (filter_mode < 0) or (is_cold == (filter_mode > 0));
             const uint32_t filtered_m_blocks = matches ? num_m_blocks : 0u;
 
             const uint32_t inclusive_filtered = math::warp_inclusive_sum(filtered_m_blocks, lane_idx);
-            const uint32_t inclusive_canonical = filter_mode < 0
+            const uint32_t inclusive_canonical = (not kHasFilter or filter_mode < 0)
                 ? inclusive_filtered
                 : math::warp_inclusive_sum(num_m_blocks, lane_idx);
             const uint32_t lane_filtered_offset = filtered_block_offset + inclusive_filtered - filtered_m_blocks;
@@ -542,6 +558,17 @@ struct MegaMoEScheduler {
         return result;
     }
 
+    CUTLASS_DEVICE task_info_t create_task(const BlockPhase& block_phase,
+                                           const uint32_t& task_idx,
+                                           const uint32_t& num_clusters,
+                                           const uint32_t& shape_n,
+                                           const uint32_t& shape_k,
+                                           const int filter_mode = -1) const {
+        return filter_mode < 0
+            ? create_task_impl<false>(block_phase, task_idx, num_clusters, shape_n, shape_k, -1)
+            : create_task_impl<true>(block_phase, task_idx, num_clusters, shape_n, shape_k, filter_mode);
+    }
+
     static CUTLASS_DEVICE uint32_t get_next_task_idx(const uint32_t* global_task_count_ptr) {
         uint32_t result = 0;
         if (cute::elect_one_sync())
@@ -558,32 +585,34 @@ struct MegaMoEScheduler {
         int chosen_filter = -1;
         bool need_l2_wait = false;
 
-        if (drp_state == 0) {
-            const uint32_t idx = get_next_task_idx(drp_cnt1);
-            if (idx < drp_h1) {
-                chosen_phase = BlockPhase::Linear1;
-                chosen_task_idx = idx;
-                chosen_num_clusters = kNumL1Clusters;
-                chosen_shape_n = L1_SHAPE_N;
-                chosen_shape_k = L1_SHAPE_K;
-                chosen_filter = 1;
-            } else {
-                drp_state = 1;
+        if (drp_h1 != 0) {
+            if (drp_state == 0) {
+                const uint32_t idx = get_next_task_idx(drp_cnt1);
+                if (idx < drp_h1) {
+                    chosen_phase = BlockPhase::Linear1;
+                    chosen_task_idx = idx;
+                    chosen_num_clusters = kNumL1Clusters;
+                    chosen_shape_n = L1_SHAPE_N;
+                    chosen_shape_k = L1_SHAPE_K;
+                    chosen_filter = 1;
+                } else {
+                    drp_state = 1;
+                }
             }
-        }
-        if (chosen_phase == BlockPhase::None and drp_state == 1) {
-            // Every cold L1 task is claimed by now (this lane drained drp_cnt1), so cold L2 starts immediately without
-            // waiting for HBM L1 waves; each L2 K-block still waits on L2KBlockDependency in the consumer warp.
-            const uint32_t idx = get_next_task_idx(drp_cnt2);
-            if (idx < drp_h2) {
-                chosen_phase = BlockPhase::Linear2;
-                chosen_task_idx = idx;
-                chosen_num_clusters = kNumL2Clusters;
-                chosen_shape_n = L2_SHAPE_N;
-                chosen_shape_k = L2_SHAPE_K;
-                chosen_filter = 1;
-            } else {
-                drp_state = 2;
+            if (chosen_phase == BlockPhase::None and drp_state == 1) {
+                // Every cold L1 task is claimed by now (this lane drained drp_cnt1), so cold L2 starts immediately without
+                // waiting for HBM L1 waves; each L2 K-block still waits on L2KBlockDependency in the consumer warp.
+                const uint32_t idx = get_next_task_idx(drp_cnt2);
+                if (idx < drp_h2) {
+                    chosen_phase = BlockPhase::Linear2;
+                    chosen_task_idx = idx;
+                    chosen_num_clusters = kNumL2Clusters;
+                    chosen_shape_n = L2_SHAPE_N;
+                    chosen_shape_k = L2_SHAPE_K;
+                    chosen_filter = 1;
+                } else {
+                    drp_state = 2;
+                }
             }
         }
         if (chosen_phase == BlockPhase::None) {
@@ -628,8 +657,11 @@ struct MegaMoEScheduler {
             }
         }
 
-        auto task_info = create_task(
-            chosen_phase, chosen_task_idx, chosen_num_clusters, chosen_shape_n, chosen_shape_k, chosen_filter);
+        auto task_info = drp_h1 == 0
+            ? create_task_impl<false>(
+                chosen_phase, chosen_task_idx, chosen_num_clusters, chosen_shape_n, chosen_shape_k, -1)
+            : create_task_impl<true>(
+                chosen_phase, chosen_task_idx, chosen_num_clusters, chosen_shape_n, chosen_shape_k, chosen_filter);
         if (need_l2_wait) {
             // Wait until all required HBM L1 tasks for this HBM block index are claimed
             const uint32_t hbm_block_idx = chosen_task_idx / kNumL2Clusters;

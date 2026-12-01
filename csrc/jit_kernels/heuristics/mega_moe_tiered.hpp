@@ -101,12 +101,14 @@ static std::tuple<int, int, int, int, int> tiered_block_config_for_mega_moe(
 
 static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
     const int& smem_capacity,
-    const int& num_experts, const int& hidden,
+    const int& num_experts, const int& num_experts_per_rank, const int& hidden,
+    const int& intermediate_hidden,
     const int& block_m, const int& block_n, const int& block_k, 
     const int& num_bytes_per_pull, const int& store_block_m,
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
     const int& num_dispatch_warps, const int& num_epilogue_warps,
-    const deep_gemm::MmaKind& mma_kind) {
+    const deep_gemm::MmaKind& mma_kind,
+    const bool& use_csf_scales = false) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -134,15 +136,21 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
     const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(sched::TaskInfo<true>));
 
     // Barriers (stage-independent): dispatch + tensor memory full/empty + combine (2 per epilogue warp)
-    // + schedule task publish full/empty barriers.
-    const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
+    // + schedule task publish full/empty barriers + drp_slot_map barrier + csf_barrier.
+    const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2 + 2) * 8;
 
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
     const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
         store_block_m * num_epilogue_warps * static_cast<int>(sizeof(float)) : 0;
 
-    // Tensor memory pointer
-    const int smem_tmem_ptr = 4;
+    // Tensor memory pointer + 16B-aligned SMEM mirror of active_slot_map
+    const int smem_tmem_and_slot_map = 16 + num_experts_per_rank * static_cast<int>(sizeof(int32_t));
+
+    // Inline 1-bit CSF packet + overflow SMEM buffers (only when use_csf_scales is enabled)
+    const int max_k_blocks = std::max(hidden, intermediate_hidden) / block_k;
+    const int csf_pkt_bytes = 128 + max_k_blocks * 64 + 16 + 256;
+    const int csf_ovf_bytes = 256 * static_cast<int>(sizeof(uint32_t));
+    const int smem_csf = use_csf_scales ? align(csf_pkt_bytes + csf_ovf_bytes + 32, 64) : 0;
 
     // SF is aligned to UTCCP 128-element granularity
     const int smem_sfa_per_stage = is_mma_with_sf(mma_kind) ? sf_block_m * (block_k / gran_k) : 0;
@@ -158,13 +166,14 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
 
     // Fixed total
     const int smem_fixed = smem_dispatch_size + smem_cd + smem_amax_reduction + smem_barriers +
-        smem_task_info + smem_tmem_ptr;
+        smem_task_info + smem_tmem_and_slot_map + smem_csf;
 
-    // Select maximum number of stages
+    // Select maximum number of stages (align final SharedStorage size up to kSmemAlignment, matching alignas(1024))
     const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
     DG_HOST_ASSERT(num_stages >= 2);
 
-    return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
+    const int smem_size = std::min(smem_capacity, align(smem_fixed + num_stages * smem_size_per_stage, kSmemAlignment));
+    return {num_stages, smem_size};
 }
 
 static MegaMoEConfig get_tiered_mega_moe_config(
@@ -173,7 +182,8 @@ static MegaMoEConfig get_tiered_mega_moe_config(
     const int& hidden, const int& intermediate_hidden,
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
-    const deep_gemm::MmaKind& mma_kind) {
+    const deep_gemm::MmaKind& mma_kind,
+    const bool& use_csf_scales = false) {
 
     // Block config
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
@@ -204,11 +214,11 @@ static MegaMoEConfig get_tiered_mega_moe_config(
     // Pipeline
     const auto [num_stages, smem_size] = tiered_pipeline_config_for_mega_moe(
         SM100ArchSpec::smem_capacity,
-        num_experts, hidden,
+        num_experts, num_experts_per_rank, hidden, intermediate_hidden,
         block_m, block_n, block_k, num_bytes_per_pull, store_block_m,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
-        mma_kind);
+        mma_kind, use_csf_scales);
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
