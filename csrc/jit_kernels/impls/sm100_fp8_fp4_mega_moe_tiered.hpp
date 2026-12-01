@@ -35,26 +35,34 @@ static void sm100_fp8_fp4_mega_moe_tiered(
     const float& activation_beta,
     const bool& fast_math,
     const bool& shared_first = false,
-    const int& num_sms_override = 0
+    const int& num_sms_override = 0,
+    const bool& is_gated = true,
+    const std::optional<torch::Tensor>& post_expert_norm_weight = std::nullopt,
+    const float& post_norm_eps = 1e-12f
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
+    const int l1_shape_n = is_gated ? intermediate_hidden * 2 : intermediate_hidden;
+    const int shared_l1_shape_n = is_gated ? shared_intermediate_hidden * 2 : shared_intermediate_hidden;
 
     const bool use_csf_scales = (l1_weights_sf.numel() == 0 and l2_weights_sf.numel() == 0);
+    const bool with_post_norm = post_expert_norm_weight.has_value();
 
     // Heuristics
     const auto config = tiered::get_tiered_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        MmaKind::MXFP8FP4, use_csf_scales);
+        MmaKind::MXFP8FP4, use_csf_scales, is_gated);
 
     // Make tensormap
     constexpr int kGranK = 32;
     const int sf_smem_outer_dim = config.block_k / (kGranK * 4);
+    const int l1_out_block_n = is_gated ? (config.block_n / 2) : config.block_n;
+    const int l1_out_swizzle = is_gated ? (config.swizzle_acts_mode / 2) : config.swizzle_acts_mode;
     const auto tensor_map_l1_acts = make_tma_2d_desc(l1_acts,
                                                      hidden, config.num_ring_tokens,
                                                      config.block_k, config.load_block_m,
@@ -66,24 +74,23 @@ static void sm100_fp8_fp4_mega_moe_tiered(
                                                         1, 0, 0, false,
                                                         sf_smem_outer_dim, static_cast<int>(l1_acts_sf.stride(-1)));
     const auto tensor_map_l1_weights = make_tma_2d_desc(l1_weights,
-                                                        hidden, num_experts_per_rank * intermediate_hidden * 2,
+                                                        hidden, num_experts_per_rank * l1_shape_n,
                                                         config.block_k, config.load_block_n,
                                                         static_cast<int>(l1_weights.stride(-2)),
                                                         config.swizzle_weights_mode);
     const auto tensor_map_l1_weights_sf = use_csf_scales ? tensor_map_l1_acts_sf : make_tma_sf_desc(
                                                            cute::UMMA::Major::MN, l1_weights_sf,
-                                                           intermediate_hidden * 2, hidden,
+                                                           l1_shape_n, hidden,
                                                            config.block_n, kGranK,
                                                            num_experts_per_rank, 0, 0, false,
                                                            sf_smem_outer_dim, static_cast<int>(l1_weights_sf.stride(-1)));
-    // NOTES: L1 output and L2 activations are essentially the same tensor.
-    // Post-SwiGLU output has half the N width (`BLOCK_N / 2` per input tile),
-    // so the swizzle mode is also halved (128 -> 64).
+    // NOTES: L1 output and L2 activations are the same tensor.
+    // Gated SwiGLU halves N width (`BLOCK_N / 2`, 64B swizzle); non-gated ReLU2 keeps full `BLOCK_N` (128B swizzle).
     const auto tensor_map_l1_output = make_tma_2d_desc(l2_acts,
                                                        intermediate_hidden, config.num_ring_tokens,
-                                                       config.block_n / 2, config.store_block_m,
+                                                       l1_out_block_n, config.store_block_m,
                                                        static_cast<int>(l2_acts.stride(-2)),
-                                                       config.swizzle_acts_mode / 2);
+                                                       l1_out_swizzle);
     const auto tensor_map_l2_acts = make_tma_2d_desc(l2_acts,
                                                      intermediate_hidden, config.num_ring_tokens,
                                                      config.block_k, config.load_block_m,
@@ -120,22 +127,22 @@ static void sm100_fp8_fp4_mega_moe_tiered(
         sf_smem_outer_dim, static_cast<int>(shared_l1_acts_sf.stride(-1))) : tensor_map_l1_acts_sf;
     const auto tensor_map_shared_l1_weights = num_shared_experts > 0 ? make_tma_2d_desc(
         shared_l1_weights,
-        hidden, shared_intermediate_hidden * 2,
+        hidden, shared_l1_shape_n,
         config.block_k, config.load_block_n,
         static_cast<int>(shared_l1_weights.stride(-2)),
         config.swizzle_weights_mode) : tensor_map_l1_weights;
     const auto tensor_map_shared_l1_weights_sf = num_shared_experts > 0 ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l1_weights_sf,
-        shared_intermediate_hidden * 2, hidden,
+        shared_l1_shape_n, hidden,
         config.block_n, kGranK,
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(shared_l1_weights_sf.stride(-1))) : tensor_map_l1_weights_sf;
     const auto tensor_map_shared_l1_output = num_shared_experts > 0 ? make_tma_2d_desc(
         shared_l2_acts,
         shared_intermediate_hidden, num_max_tokens_per_rank,
-        config.block_n / 2, config.store_block_m,
+        l1_out_block_n, config.store_block_m,
         static_cast<int>(shared_l2_acts.stride(-2)),
-        config.swizzle_acts_mode / 2) : tensor_map_l1_output;
+        l1_out_swizzle) : tensor_map_l1_output;
     const auto tensor_map_shared_l2_acts = num_shared_experts > 0 ? make_tma_2d_desc(
         shared_l2_acts,
         shared_intermediate_hidden, num_max_tokens_per_rank,
@@ -161,10 +168,13 @@ static void sm100_fp8_fp4_mega_moe_tiered(
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(shared_l2_weights_sf.stride(-1))) : tensor_map_l2_weights_sf;
 
-    // Stats can be optional
+    // Stats and optional per-expert post-norm weights
     int* cumulative_local_expert_recv_stats_ptr = nullptr;
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
+    const float* post_expert_norm_weight_ptr = nullptr;
+    if (post_expert_norm_weight.has_value())
+        post_expert_norm_weight_ptr = post_expert_norm_weight->data_ptr<float>();
 
     const int max_device_sms = jit->device.get_num_sms();
     DG_HOST_ASSERT(num_sms_override == 0 or (0 < num_sms_override and num_sms_override <= max_device_sms));
@@ -215,7 +225,9 @@ static void __instantiate_kernel() {{
         to_string(activation_alpha),
         to_string(activation_beta),
         fast_math ? "true" : "false",
-        to_string(l1_weights.scalar_type()) + ", " + (shared_first ? "true" : "false") + ", " + (use_csf_scales ? "true" : "false")));
+        to_string(l1_weights.scalar_type()) + ", " + (shared_first ? "true" : "false") + ", " +
+            (use_csf_scales ? "true" : "false") + ", " + (is_gated ? "true" : "false") + ", " +
+            (with_post_norm ? "true" : "false")));
 
     // Launch
     jit->launch(
@@ -247,7 +259,9 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_acts,
         tensor_map_shared_l2_acts_sf,
         tensor_map_shared_l2_weights,
-        tensor_map_shared_l2_weights_sf);
+        tensor_map_shared_l2_weights_sf,
+        post_expert_norm_weight_ptr,
+        post_norm_eps);
 }
 
 } // namespace deep_gemm

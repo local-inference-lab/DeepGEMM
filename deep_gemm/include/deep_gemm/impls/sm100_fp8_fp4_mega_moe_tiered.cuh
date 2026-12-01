@@ -269,8 +269,10 @@ template <
     typename weight_dtype_t,
     bool kSharedFirst = false,
     bool kUseCsfScales = false,
+    bool kIsGated = true,
+    bool kWithPostExpertNorm = false,
     bool kHasShared = (kNumSharedExperts > 0),
-    uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
+    uint32_t L1_SHAPE_N = kIsGated ? kIntermediateHidden * 2 : kIntermediateHidden,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
     uint32_t L2_SHAPE_K = kIntermediateHidden,
@@ -308,7 +310,9 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_acts,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_acts_sf,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights,
-                            const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf) {
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf,
+                            const float* post_expert_norm_weight,
+                            const float post_norm_eps) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -370,11 +374,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         kNumMaxTokensPerRank, kNumTopk,
         kNumRingTokens, kNumSFRingTokens,
         /*with_sf=*/ true,
-        kNumSharedExperts
+        kNumSharedExperts,
+        kWithPostExpertNorm
     );
     const auto workspace = buffer.workspace;
 
-    using L2KBlockDependency = sched::tiered::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
+    using L2KBlockDependency = sched::tiered::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, kIsGated>;
 
     // SF and its buffer configs
     constexpr uint32_t kGranK = 32;
@@ -433,8 +438,8 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     constexpr uint32_t kNumScheduleConsumerThreads = 2 * kNumEpilogueThreads;
 
     // Shared memory sizes
-    // NOTES: FP8 CD output for L1 (2 TMA stages, BLOCK_N/2 post-SwiGLU), BF16 output for L2 (no TMA, a single stage)
-    constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
+    // NOTES: FP8 CD output for L1 (2 TMA stages: BLOCK_N/2 gated or BLOCK_N non-gated), BF16 output for L2 (no TMA, single stage)
+    constexpr uint32_t L1_OUT_BLOCK_N = kIsGated ? (BLOCK_N / 2) : BLOCK_N;
     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
 
     constexpr uint32_t kCsfMaxKBlocks = (L1_SHAPE_K > L2_SHAPE_K ? L1_SHAPE_K : L2_SHAPE_K) / BLOCK_K;
@@ -453,7 +458,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         alignas(kSharedMemoryAlignment) weight_dtype_t smem_b[kNumStages][LOAD_BLOCK_N * BLOCK_K];
         uint32_t smem_sfa[kNumStages][SF_BLOCK_M * (BLOCK_K / 128)];
         uint32_t smem_sfb[kNumStages][SF_BLOCK_N * (BLOCK_K / 128)];
-        float2 amax_reduction[kNumEpilogueWarps][AMAX_REDUCTION_WARP_BUFFER_SIZE];
+        float2 amax_reduction[kIsGated ? kNumEpilogueWarps : 1][kIsGated ? AMAX_REDUCTION_WARP_BUFFER_SIZE : 1];
         task_info_t task_infos[kNumScheduleStages];
         Barrier dispatch_barriers[kNumDispatchWarps];
         Barrier full_barriers[kNumStages];
@@ -567,6 +572,14 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         (warp_idx != kNumDispatchWarps + 1 and warp_idx != kNumDispatchWarps + 3))
         w6p3::dep_wait(w6c11, r1_flag, kNumThreads - (early_shared_weights ? 64u : 0u),
                        warp_idx == 0 and ptx::get_lane_idx() == 0);
+
+    // Double-buffered post-expert RMSNorm sum-of-squares selector, snapshotted once after dep_wait.
+    uint32_t pn_buf = 0u;
+    uint32_t pn_prev_dirty = 0u;
+    if constexpr (kWithPostExpertNorm) {
+        pn_buf = ptx::ld_volatile(workspace.get_post_norm_buf_idx_ptr()) & 1u;
+        pn_prev_dirty = ptx::ld_volatile(workspace.get_post_norm_dirty_count_ptr(pn_buf ^ 1u));
+    }
 
     // Task scheduler
     auto scheduler = sched::tiered::MegaMoEScheduler<
@@ -1045,6 +1058,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         // NOTES: it is overlapped with combine reduction epilogue
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
+        // Zero the inactive sum-of-squares buffer (dirtied by the previous call) while combine reads the active one.
+        if constexpr (kWithPostExpertNorm) {
+            float* const prev_sum_sq = buffer.get_post_norm_sum_sq_ptr(pn_buf ^ 1u);
+            for (uint32_t i = sm_idx * kNumDispatchThreads + thread_idx; i < pn_prev_dirty; i += kNumSMs * kNumDispatchThreads)
+                prev_sum_sq[i] = 0.0f;
+        }
+
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
         if (sm_idx == 0) {
             // SM 0: clear expert send count and schedule task counters
@@ -1058,6 +1078,11 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 workspace.get_l2_task_count_ptr()[1] = 0;
                 *workspace.get_shared_l1_task_count_ptr() = 0;
                 *workspace.get_shared_l2_task_count_ptr() = 0;
+                if constexpr (kWithPostExpertNorm) {
+                    *workspace.get_post_norm_dirty_count_ptr(pn_buf) = num_tokens * kNumTopk;
+                    *workspace.get_post_norm_dirty_count_ptr(pn_buf ^ 1u) = 0u;
+                    *workspace.get_post_norm_buf_idx_ptr() = pn_buf ^ 1u;
+                }
                 if (drp_host and not drp_indir) {   // Derpseek static host lane claim counters
                     cumulative_local_expert_recv_stats[12] = 0;
                     cumulative_local_expert_recv_stats[13] = 0;
@@ -1202,7 +1227,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                          blockIdx.x, pool_block_idx, task_info.local_expert_idx, num_expected_tokens, ptx::ld_acq(ptr), (int) allt_head);
             } else if (task_info.block_phase == sched::tiered::BlockPhase::SharedLinear2) {
                 const auto ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
-                const auto num_expected_blocks = (SHARED_L2_SHAPE_K / BLOCK_N) * 2;
+                const auto num_expected_blocks = (SHARED_L2_SHAPE_K / BLOCK_N) * (kIsGated ? 2u : 1u);
                 DRP_SPIN(ptx::ld_acq(ptr) != num_expected_blocks,
                          "DERPSEEK MegaMoE stuck: shared L2 waits for shared L1, block %u expected %u have %u\n",
                          blockIdx.x, num_expected_blocks, ptx::ld_acq(ptr));
@@ -1820,15 +1845,17 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     }
 
                     // Iterate all atoms in the store block
-                    float2 activation_values[kNumAtomsPerStore][2];
+                    constexpr uint32_t kNumActPairsPerAtom = kIsGated ? 2u : 4u;
+                    float2 activation_values[kNumAtomsPerStore][kNumActPairsPerAtom];
                     float2 amax_values[kNumAtomsPerStore];
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
                         const uint32_t j = s * kNumAtomsPerStore + i;
 
                         // Load weights from global into register cache per 32 tokens
+                        // When per-expert output RMSNorm is active, top-k weights are applied in combine instead.
                         DG_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
-                        if (not task_info.is_shared() and (j * ATOM_M) % 32 == 0 and
+                        if (not kWithPostExpertNorm and not task_info.is_shared() and (j * ATOM_M) % 32 == 0 and
                             (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
                             if (allt_head) {
                                 const uint32_t token = epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + lane_idx;
@@ -1843,10 +1870,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         }
 
                         // Load weights from register cache
-                        const float2 weights = {
-                            ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
-                            ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
-                        };
+                        float2 weights = {1.0f, 1.0f};
+                        if constexpr (not kWithPostExpertNorm) {
+                            weights = {
+                                ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
+                                ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
+                            };
+                        }
 
                         // Load from TMEM
                         uint2 raw_values[4];
@@ -1863,48 +1893,65 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
                         }
 
-                        // Apply SwiGLU: gate * sigmoid(alpha * gate) * (up + beta)
                         auto fp32_values = reinterpret_cast<float2*>(raw_values);
-                        #pragma unroll
-                        for (uint32_t k = 0; k < 2; ++ k) {
-                            auto bf16_gate = __float22bfloat162_rn(fp32_values[k * 2 + 0]);
-                            auto bf16_up =   __float22bfloat162_rn(fp32_values[k * 2 + 1]);
+                        if constexpr (kIsGated) {
+                            // Apply SwiGLU: gate * sigmoid(alpha * gate) * (up + beta)
+                            #pragma unroll
+                            for (uint32_t k = 0; k < 2; ++ k) {
+                                auto bf16_gate = __float22bfloat162_rn(fp32_values[k * 2 + 0]);
+                                auto bf16_up =   __float22bfloat162_rn(fp32_values[k * 2 + 1]);
 
-                            // Clamp
-                            if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity()) {
-                                bf16_gate = __hmin2(bf16_gate, {kActivationClamp, kActivationClamp});
-                                bf16_up = __hmax2(bf16_up, {-kActivationClamp, -kActivationClamp});
-                                bf16_up = __hmin2(bf16_up, {kActivationClamp, kActivationClamp});
-                            }
+                                // Clamp
+                                if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity()) {
+                                    bf16_gate = __hmin2(bf16_gate, {kActivationClamp, kActivationClamp});
+                                    bf16_up = __hmax2(bf16_up, {-kActivationClamp, -kActivationClamp});
+                                    bf16_up = __hmin2(bf16_up, {kActivationClamp, kActivationClamp});
+                                }
 
-                            // SwiGLU
-                            const auto gate = __bfloat1622float2(bf16_gate);
-                            auto sigmoid_input = gate;
-                            if constexpr (kActivationAlpha != 1.0f)
-                                sigmoid_input = __fmul2_rn(
-                                    sigmoid_input, {kActivationAlpha, kActivationAlpha});
-                            auto neg_gate_exp = make_float2(
-                                kFastMath ? __expf(-sigmoid_input.x) : expf(-sigmoid_input.x),
-                                kFastMath ? __expf(-sigmoid_input.y) : expf(-sigmoid_input.y));
-                            const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
-                            float2 gated;
-                            if constexpr (kFastMath) {
-                                gated = __fmul2_rn(
-                                    gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
-                            } else {
-                                gated = {gate.x / denom.x, gate.y / denom.y};
+                                // SwiGLU
+                                const auto gate = __bfloat1622float2(bf16_gate);
+                                auto sigmoid_input = gate;
+                                if constexpr (kActivationAlpha != 1.0f)
+                                    sigmoid_input = __fmul2_rn(
+                                        sigmoid_input, {kActivationAlpha, kActivationAlpha});
+                                auto neg_gate_exp = make_float2(
+                                    kFastMath ? __expf(-sigmoid_input.x) : expf(-sigmoid_input.x),
+                                    kFastMath ? __expf(-sigmoid_input.y) : expf(-sigmoid_input.y));
+                                const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
+                                float2 gated;
+                                if constexpr (kFastMath) {
+                                    gated = __fmul2_rn(
+                                        gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
+                                } else {
+                                    gated = {gate.x / denom.x, gate.y / denom.y};
+                                }
+                                auto up = __bfloat1622float2(bf16_up);
+                                if constexpr (kActivationBeta != 0.0f)
+                                    up = __fadd2_rn(up, {kActivationBeta, kActivationBeta});
+                                activation_values[i][k] = __fmul2_rn(
+                                    __fmul2_rn(gated, up), weights);
                             }
-                            auto up = __bfloat1622float2(bf16_up);
-                            if constexpr (kActivationBeta != 0.0f)
-                                up = __fadd2_rn(up, {kActivationBeta, kActivationBeta});
-                            activation_values[i][k] = __fmul2_rn(
-                                __fmul2_rn(gated, up), weights);
+                        } else {
+                            // Non-gated ReLU2: bf16(max(bf16(x), 0)^2)
+                            #pragma unroll
+                            for (uint32_t k = 0; k < 4; ++ k) {
+                                auto val = __bfloat1622float2(__float22bfloat162_rn(fp32_values[k]));
+                                val.x = fmaxf(val.x, 0.0f);
+                                val.y = fmaxf(val.y, 0.0f);
+                                val = __fmul2_rn(val, val);
+                                val = __bfloat1622float2(__float22bfloat162_rn(val));
+                                if constexpr (kWithPostExpertNorm) {
+                                    activation_values[i][k] = val;
+                                } else {
+                                    activation_values[i][k] = __fmul2_rn(val, weights);
+                                }
+                            }
                         }
 
                         // Amax reduction (thread-level)
                         float2 thread_local_amax = {0.f, 0.f};
                         #pragma unroll
-                        for (uint32_t k = 0; k < 2; ++ k) {
+                        for (uint32_t k = 0; k < kNumActPairsPerAtom; ++ k) {
                             thread_local_amax.x = fmaxf(thread_local_amax.x, fabsf(activation_values[i][k].x));
                             thread_local_amax.y = fmaxf(thread_local_amax.y, fabsf(activation_values[i][k].y));
                         }
@@ -1915,9 +1962,11 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         amax_values[i].y = math::warp_reduce<4, true>(
                             thread_local_amax.y, math::ReduceMax<float>());
 
-                        // Reduce amax (warp-pair-level)
-                        if (lane_idx < 4)
-                            shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax_values[i];
+                        // Reduce amax (warp-pair-level, gated only: non-gated warps own full 32-col SF groups)
+                        if constexpr (kIsGated) {
+                            if (lane_idx < 4)
+                                shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax_values[i];
+                        }
                         __syncwarp();
                     }
 
@@ -1930,11 +1979,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     // Cast to FP8 E4M3 and store into shared memory
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                        // Reduce amax (warp-pair-level)
-                        const float2 wp_amax =
-                            shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
-                        amax_values[i].x = fmaxf(amax_values[i].x, wp_amax.x);
-                        amax_values[i].y = fmaxf(amax_values[i].y, wp_amax.y);
+                        // Reduce amax (warp-pair-level, gated only)
+                        if constexpr (kIsGated) {
+                            const float2 wp_amax =
+                                shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
+                            amax_values[i].x = fmaxf(amax_values[i].x, wp_amax.x);
+                            amax_values[i].y = fmaxf(amax_values[i].y, wp_amax.y);
+                        }
 
                         // Calculate SF
                         const uint2 sf_exp = {math::get_ue8m0_sf_exp(amax_values[i].x),
@@ -1942,26 +1993,44 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         const float2 sf_inv = {math::get_ue8m0_sf_inv<float>(sf_exp.x),
                                                math::get_ue8m0_sf_inv<float>(sf_exp.y)};
 
-                        // Cast
-                        const float2 upper = __fmul2_rn(activation_values[i][0], sf_inv);
-                        const float2 lower = __fmul2_rn(activation_values[i][1], sf_inv);
-                        const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(upper.x, upper.y, lower.x, lower.y));
+                        if constexpr (kIsGated) {
+                            // Cast
+                            const float2 upper = __fmul2_rn(activation_values[i][0], sf_inv);
+                            const float2 lower = __fmul2_rn(activation_values[i][1], sf_inv);
+                            const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(upper.x, upper.y, lower.x, lower.y));
 
-                        // STSM
-                        uint32_t row = lane_idx;
-                        uint32_t col = warp_idx_in_wg;
-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx])
-                            + i * ATOM_M * L1_OUT_BLOCK_N
-                            + row * L1_OUT_BLOCK_N
-                            // Use 64B swizzle for SwiGLU, so divided by 2
-                            + (col ^ (row / 2)) * kNumBankGroupBytes;
-                        ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, smem_ptr);
+                            // STSM (64B swizzle for SwiGLU)
+                            uint32_t row = lane_idx;
+                            uint32_t col = warp_idx_in_wg;
+                            const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx])
+                                + i * ATOM_M * L1_OUT_BLOCK_N
+                                + row * L1_OUT_BLOCK_N
+                                + (col ^ (row / 2)) * kNumBankGroupBytes;
+                            ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, smem_ptr);
+                        } else {
+                            // Cast 8 FP8 values per lane
+                            const float2 v0 = __fmul2_rn(activation_values[i][0], sf_inv);
+                            const float2 v1 = __fmul2_rn(activation_values[i][1], sf_inv);
+                            const float2 v2 = __fmul2_rn(activation_values[i][2], sf_inv);
+                            const float2 v3 = __fmul2_rn(activation_values[i][3], sf_inv);
+                            const auto fp8_lo = __nv_fp8x4_e4m3(make_float4(v0.x, v0.y, v1.x, v1.y));
+                            const auto fp8_hi = __nv_fp8x4_e4m3(make_float4(v2.x, v2.y, v3.x, v3.y));
+
+                            // STSM (128B swizzle: 8 bank groups per row, 2 per warp)
+                            const uint32_t row = lane_idx % 8;
+                            const uint32_t col = warp_idx_in_wg * 2 + lane_idx / 8;
+                            const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx])
+                                + i * ATOM_M * L1_OUT_BLOCK_N
+                                + row * L1_OUT_BLOCK_N
+                                + (col ^ row) * kNumBankGroupBytes;
+                            ptx::SM100_U8x8_STSM_T<__nv_fp8x4_e4m3>::copy(fp8_lo, fp8_hi, smem_ptr);
+                        }
 
                         // Store SF to `buffer.l2_sf_buffer` as UE8M0 (MN-major layout)
-                        // Only one warp per pair writes (both hold the same SF after cross-warp reduce)
-                        // Each lane < 4 holds SF for 2 rows (sf.x and sf.y)
-                        if (warp_idx_in_wg % 2 == 0 and lane_idx < 4) {
-                            const uint32_t k_idx = n_block_idx * 2 + warp_idx_in_wg / 2;
+                        // Gated: one warp per pair writes; non-gated: every warp owns a full 32-col SF group.
+                        if ((not kIsGated or warp_idx_in_wg % 2 == 0) and lane_idx < 4) {
+                            const uint32_t k_idx = kIsGated ? (n_block_idx * 2 + warp_idx_in_wg / 2)
+                                                            : (n_block_idx * 4 + warp_idx_in_wg);
                             const uint32_t k_uint_idx = k_idx / 4, byte_idx = k_idx % 4;
                             const uint32_t mn_stride = (task_info.is_shared() ? kNumSharedSFTokens : kNumSFRingTokens) * sizeof(uint32_t);
                             const auto sf_base_ptr = task_info.is_shared() ?
@@ -2134,6 +2203,28 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             dst_token.get_base_ptr(),
                             n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
                         *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+
+                        // Accumulate per-route BF16 sum-of-squares for post-expert RMSNorm in combine.
+                        if constexpr (kWithPostExpertNorm) {
+                            if (not task_info.is_shared()) {
+                                const auto bf_pairs = reinterpret_cast<const nv_bfloat162*>(&packed);
+                                float partial = 0.0f;
+                                #pragma unroll
+                                for (uint32_t q = 0; q < 4; ++ q) {
+                                    const float2 vf = __bfloat1622float2(bf_pairs[q]);
+                                    partial = __fmaf_rn(vf.x, vf.x, partial);
+                                    partial = __fmaf_rn(vf.y, vf.y, partial);
+                                }
+                                // 16-lane half-warp mask: the valid_m break can retire the other half-warp.
+                                const uint32_t row_mask = 0x0000ffffu << (16u * (lane_idx / 16u));
+                                #pragma unroll
+                                for (uint32_t d = 1; d < 16; d <<= 1)
+                                    partial += __shfl_xor_sync(row_mask, partial, d);
+                                if ((lane_idx & 15u) == 0u) {
+                                    atomicAdd(buffer.get_post_norm_sum_sq_ptr(pn_buf, dst_token_idx, dst_topk_idx), partial);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2156,10 +2247,10 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         constexpr uint32_t kNumChunkSlots = 3;
         constexpr uint32_t kNumMaxRegistersForBuffer = 128;
 
-        // NOTES: either 1 or 2 chunks for simplicity
-        // NOTES: Restrict on both smem and register
+        // 1, 2, or 4 chunks based on SMEM and register budget (4 chunks required at H=8192).
         constexpr uint32_t kNumChunks =
-            kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes <= kNumReusableSmemBytes and kHidden <= 32 * kNumMaxRegistersForBuffer ? 1 : 2;
+            (kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes <= kNumReusableSmemBytes and kHidden <= 32 * kNumMaxRegistersForBuffer) ? 1u :
+            (kHidden % 2 == 0 and kNumChunkSlots * kNumEpilogueWarps * (kNumHiddenBytes / 2) <= kNumReusableSmemBytes and (kHidden / 2) <= 32 * kNumMaxRegistersForBuffer) ? 2u : 4u;
         constexpr uint32_t kNumChunkBytes = kNumHiddenBytes / kNumChunks;
         constexpr uint32_t kNumChunkUint4 = kNumChunkBytes / sizeof(uint4);
         constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / 32;
@@ -2287,6 +2378,15 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         static_cast<int>(buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]) :
                         (kNumSharedExperts > 0 and lane_idx == kNumTopk ? static_cast<int>(kNumTopk) : -1);
                     const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
+                    float slot_inv_rms = 1.0f;
+                    float slot_weight = 1.0f;
+                    if constexpr (kWithPostExpertNorm) {
+                        if (lane_idx < kNumTopk and ((total_mask >> lane_idx) & 1u)) {
+                            const float sum_sq = *buffer.get_post_norm_sum_sq_ptr(pn_buf, token_idx, lane_idx);
+                            slot_inv_rms = rsqrtf(sum_sq / static_cast<float>(kHidden) + post_norm_eps);
+                            slot_weight = __ldg(buffer.input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk + lane_idx);
+                        }
+                    }
                     #pragma unroll 1
                     for (uint32_t step = 0; step < kNumSteps; step += kUnroll) {
                         uint4 v[kUnroll][kNumSlots];
@@ -2305,6 +2405,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         }
                         #pragma unroll
                         for (uint32_t u = 0; u < kUnroll; ++ u) {
+                            const uint32_t elem_off = ((step + u) * kNumStepBytes + lane_idx * 16u) / 2u;
                             float2 r[4] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};
                             #pragma unroll
                             for (uint32_t order = 0; order < kNumSlots; ++ order) {
@@ -2312,6 +2413,25 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                                     (order == 0 ? kNumTopk : order - 1) : order;
                                 if ((total_mask >> k) & 1u) {
                                     const auto bf = reinterpret_cast<const nv_bfloat162*>(&v[u][k]);
+                                    if constexpr (kWithPostExpertNorm) {
+                                        if (k < kNumTopk) {
+                                            const int expert_id = __shfl_sync(0xffffffffu, stored_topk_slot_idx, k);
+                                            const float inv_rms_k = __shfl_sync(0xffffffffu, slot_inv_rms, k);
+                                            const float weight_k = __shfl_sync(0xffffffffu, slot_weight, k);
+                                            const float* const scale_ptr = post_expert_norm_weight +
+                                                static_cast<size_t>(expert_id) * kHidden + elem_off;
+                                            #pragma unroll
+                                            for (uint32_t l = 0; l < 4; ++ l) {
+                                                const float2 vf = __bfloat1622float2(bf[l]);
+                                                const float2 sc = __ldg(reinterpret_cast<const float2*>(scale_ptr + l * 2));
+                                                const float2 normed = __bfloat1622float2(__float22bfloat162_rn(
+                                                    make_float2(vf.x * inv_rms_k * sc.x, vf.y * inv_rms_k * sc.y)));
+                                                r[l].x = __fmaf_rn(normed.x, weight_k, r[l].x);
+                                                r[l].y = __fmaf_rn(normed.y, weight_k, r[l].y);
+                                            }
+                                            continue;
+                                        }
+                                    }
                                     #pragma unroll
                                     for (uint32_t l = 0; l < 4; ++ l)
                                         ptx::accumulate(r[l], bf[l]);
@@ -2352,8 +2472,18 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
                 comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
                                  [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+                float slot_inv_rms = 1.0f;
+                float slot_weight = 1.0f;
+                if constexpr (kWithPostExpertNorm) {
+                    if (lane_idx < kNumTopk and ((total_mask >> lane_idx) & 1u)) {
+                        const float sum_sq = *buffer.get_post_norm_sum_sq_ptr(pn_buf, token_idx, lane_idx);
+                        slot_inv_rms = rsqrtf(sum_sq / static_cast<float>(kHidden) + post_norm_eps);
+                        slot_weight = __ldg(buffer.input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk + lane_idx);
+                    }
+                }
                 // all present slots' 4 channels of this lane in flight at once
                 const uint32_t byte_off = piece * kPieceChannels * static_cast<uint32_t>(sizeof(nv_bfloat16)) + lane_idx * 8u;
+                const uint32_t elem_off = byte_off / 2u;
                 uint2 w6p3_out = make_uint2(0u, 0u);
                 if (w6p3_add)
                     w6p3_out = w6p3::ld_volatile_v2(w6p3_seg + w6p3_off_out +
@@ -2374,6 +2504,28 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     const uint32_t k = kSharedFirst && kHasShared ?
                         (order == 0 ? kNumTopk : order - 1) : order;
                     if ((total_mask >> k) & 1u) {
+                        if constexpr (kWithPostExpertNorm) {
+                            if (k < kNumTopk) {
+                                const int expert_id = __shfl_sync(0xffffffffu, stored_topk_slot_idx, k);
+                                const float inv_rms_k = __shfl_sync(0xffffffffu, slot_inv_rms, k);
+                                const float weight_k = __shfl_sync(0xffffffffu, slot_weight, k);
+                                const float* const scale_ptr = post_expert_norm_weight +
+                                    static_cast<size_t>(expert_id) * kHidden + elem_off;
+                                const float2 vf0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v[k].x));
+                                const float2 vf1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v[k].y));
+                                const float2 sc0 = __ldg(reinterpret_cast<const float2*>(scale_ptr));
+                                const float2 sc1 = __ldg(reinterpret_cast<const float2*>(scale_ptr + 2));
+                                const float2 n0 = __bfloat1622float2(__float22bfloat162_rn(
+                                    make_float2(vf0.x * inv_rms_k * sc0.x, vf0.y * inv_rms_k * sc0.y)));
+                                const float2 n1 = __bfloat1622float2(__float22bfloat162_rn(
+                                    make_float2(vf1.x * inv_rms_k * sc1.x, vf1.y * inv_rms_k * sc1.y)));
+                                r0.x = __fmaf_rn(n0.x, weight_k, r0.x);
+                                r0.y = __fmaf_rn(n0.y, weight_k, r0.y);
+                                r1.x = __fmaf_rn(n1.x, weight_k, r1.x);
+                                r1.y = __fmaf_rn(n1.y, weight_k, r1.y);
+                                continue;
+                            }
+                        }
                         ptx::accumulate(r0, *reinterpret_cast<const nv_bfloat162*>(&v[k].x));
                         ptx::accumulate(r1, *reinterpret_cast<const nv_bfloat162*>(&v[k].y));
                     }

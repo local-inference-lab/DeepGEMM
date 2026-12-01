@@ -23,12 +23,13 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
-                 base: Optional['SymmBuffer'] = None):
+                 base: Optional['SymmBuffer'] = None,
+                 with_post_norm: bool = False):
         # Align token count
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
         # Init
-        assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+        assert activation in ('swiglu', 'relu2'), f'Unsupported activation `{activation}`'
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -38,6 +39,7 @@ class SymmBuffer:
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         self.activation = activation
+        self.with_post_norm = with_post_norm
 
         # Allocate or reuse a symmetric buffer
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
@@ -45,7 +47,7 @@ class SymmBuffer:
             num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden,
             mma_type, activation,
-            num_shared_experts
+            num_shared_experts, with_post_norm
         )
         if base is None:
             allocator = torch if group.size() == 1 else symm_mem
@@ -91,7 +93,8 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
                                  num_shared_experts: int = 0,
                                  use_fp8_dispatch: Union[bool, None] = None,
                                  mma_type: str = 'fp8xfp4',
-                                 activation: str = 'swiglu') -> SymmBuffer:
+                                 activation: str = 'swiglu',
+                                 with_post_norm: bool = False) -> SymmBuffer:
     # Backward compat: derive `mma_type` from `use_fp8_dispatch` if provided
     if use_fp8_dispatch is not None:
         assert use_fp8_dispatch == (mma_type.split('x')[0] == 'fp8')
@@ -105,7 +108,7 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         num_shared_experts,
-        mma_type=mma_type, activation=activation
+        mma_type=mma_type, activation=activation, with_post_norm=with_post_norm
     )
 
 
@@ -149,17 +152,23 @@ def transform_weights_for_mega_moe(
     activation: str = 'swiglu'
 ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
            Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
-    assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    assert activation in ('swiglu', 'relu2'), f'Unsupported activation `{activation}`'
+    is_gated = activation == 'swiglu'
     if isinstance(l1_weights, tuple):
-        # FP8/FP4: interleave gate/up for weight and SF, then transpose L1 SF for UTCCP
-        l1_w = _interleave_weights(l1_weights[0])
-        l1_sf = _transpose_sf_for_utccp(_interleave_weights(l1_weights[1]))
+        if is_gated:
+            # FP8/FP4 gated: interleave gate/up for weight and SF, then transpose L1 SF for UTCCP
+            l1_w = _interleave_weights(l1_weights[0])
+            l1_sf = _transpose_sf_for_utccp(_interleave_weights(l1_weights[1]))
+        else:
+            # FP8/FP4 non-gated: keep L1 weight row order, only transpose SF for UTCCP
+            l1_w = l1_weights[0]
+            l1_sf = _transpose_sf_for_utccp(l1_weights[1])
         l1_transformed = (l1_w, l1_sf)
         # L2: only transpose SF for UTCCP
         l2_transformed = (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1]))
     else:
-        # BF16: L1 interleave gate/up, L2 unchanged
-        l1_transformed = _interleave_weights(l1_weights)
+        # BF16: L1 interleave gate/up for gated only, L2 unchanged
+        l1_transformed = _interleave_weights(l1_weights) if is_gated else l1_weights
         l2_transformed = l2_weights
     return l1_transformed, l2_transformed
 
@@ -206,7 +215,9 @@ def fp8_fp4_mega_moe_tiered(y: torch.Tensor,
                             activation_alpha: float = 1.0,
                             activation_beta: float = 0.0,
                             shared_first: bool = False,
-                            num_sms: int = 0):
+                            num_sms: int = 0,
+                            post_expert_norm_weight: Optional[torch.Tensor] = None,
+                            post_norm_eps: float = 1e-12):
     _C.fp8_fp4_mega_moe_tiered(
         y,
         l1_weights, l2_weights,
@@ -222,7 +233,8 @@ def fp8_fp4_mega_moe_tiered(y: torch.Tensor,
         activation, activation_clamp,
         fast_math,
         activation_alpha, activation_beta,
-        shared_first, num_sms
+        shared_first, num_sms,
+        post_expert_norm_weight, post_norm_eps
     )
 
 
