@@ -217,7 +217,8 @@ def fp8_fp4_mega_moe_tiered(y: torch.Tensor,
                             shared_first: bool = False,
                             num_sms: int = 0,
                             post_expert_norm_weight: Optional[torch.Tensor] = None,
-                            post_norm_eps: float = 1e-12):
+                            post_norm_eps: float = 1e-12,
+                            tiled_weights: bool = False):
     _C.fp8_fp4_mega_moe_tiered(
         y,
         l1_weights, l2_weights,
@@ -234,7 +235,8 @@ def fp8_fp4_mega_moe_tiered(y: torch.Tensor,
         fast_math,
         activation_alpha, activation_beta,
         shared_first, num_sms,
-        post_expert_norm_weight, post_norm_eps
+        post_expert_norm_weight, post_norm_eps,
+        tiled_weights
     )
 
 

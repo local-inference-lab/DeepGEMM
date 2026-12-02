@@ -415,7 +415,8 @@ static void fp8_fp4_mega_moe_tiered(
     const bool& shared_first,
     const int& num_sms_override,
     const std::optional<torch::Tensor>& post_expert_norm_weight = std::nullopt,
-    const float& post_norm_eps = 1e-12f
+    const float& post_norm_eps = 1e-12f,
+    const bool& tiled_weights = false
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -557,7 +558,8 @@ static void fp8_fp4_mega_moe_tiered(
             num_sms_override,
             is_gated,
             post_expert_norm_weight,
-            post_norm_eps);
+            post_norm_eps,
+            tiled_weights);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -590,7 +592,8 @@ static void register_apis(pybind11::module_& m) {
           pybind11::arg("activation_beta"), pybind11::arg("shared_first"),
           pybind11::arg("num_sms_override"),
           pybind11::arg("post_expert_norm_weight") = std::nullopt,
-          pybind11::arg("post_norm_eps") = 1e-12f);
+          pybind11::arg("post_norm_eps") = 1e-12f,
+          pybind11::arg("tiled_weights") = false);
     m.def("bf16_mega_moe", &bf16_mega_moe);
 }
 

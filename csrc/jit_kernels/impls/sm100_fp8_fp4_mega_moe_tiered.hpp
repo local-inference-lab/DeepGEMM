@@ -38,7 +38,8 @@ static void sm100_fp8_fp4_mega_moe_tiered(
     const int& num_sms_override = 0,
     const bool& is_gated = true,
     const std::optional<torch::Tensor>& post_expert_norm_weight = std::nullopt,
-    const float& post_norm_eps = 1e-12f
+    const float& post_norm_eps = 1e-12f,
+    const bool& tiled_weights = false
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -73,11 +74,18 @@ static void sm100_fp8_fp4_mega_moe_tiered(
                                                         config.sf_block_m, kGranK,
                                                         1, 0, 0, false,
                                                         sf_smem_outer_dim, static_cast<int>(l1_acts_sf.stride(-1)));
-    const auto tensor_map_l1_weights = make_tma_2d_desc(l1_weights,
-                                                        hidden, num_experts_per_rank * l1_shape_n,
-                                                        config.block_k, config.load_block_n,
-                                                        static_cast<int>(l1_weights.stride(-2)),
-                                                        config.swizzle_weights_mode);
+    const auto tensor_map_l1_weights = tiled_weights
+        ? make_tma_2d_desc(l1_weights,
+                           config.block_k,
+                           num_experts_per_rank * (l1_shape_n / config.load_block_n) * (hidden / config.block_k) * config.load_block_n,
+                           config.block_k, config.load_block_n,
+                           config.block_k / 2,
+                           config.swizzle_weights_mode)
+        : make_tma_2d_desc(l1_weights,
+                           hidden, num_experts_per_rank * l1_shape_n,
+                           config.block_k, config.load_block_n,
+                           static_cast<int>(l1_weights.stride(-2)),
+                           config.swizzle_weights_mode);
     const auto tensor_map_l1_weights_sf = use_csf_scales ? tensor_map_l1_acts_sf : make_tma_sf_desc(
                                                            cute::UMMA::Major::MN, l1_weights_sf,
                                                            l1_shape_n, hidden,
@@ -101,11 +109,18 @@ static void sm100_fp8_fp4_mega_moe_tiered(
                                                         config.sf_block_m, kGranK,
                                                         1, 0, 0, false,
                                                         sf_smem_outer_dim, static_cast<int>(l2_acts_sf.stride(-1)));
-    const auto tensor_map_l2_weights = make_tma_2d_desc(l2_weights,
-                                                        intermediate_hidden, num_experts_per_rank * hidden,
-                                                        config.block_k, config.load_block_n,
-                                                        static_cast<int>(l2_weights.stride(-2)),
-                                                        config.swizzle_weights_mode);
+    const auto tensor_map_l2_weights = tiled_weights
+        ? make_tma_2d_desc(l2_weights,
+                           config.block_k,
+                           num_experts_per_rank * (hidden / config.load_block_n) * (intermediate_hidden / config.block_k) * config.load_block_n,
+                           config.block_k, config.load_block_n,
+                           config.block_k / 2,
+                           config.swizzle_weights_mode)
+        : make_tma_2d_desc(l2_weights,
+                           intermediate_hidden, num_experts_per_rank * hidden,
+                           config.block_k, config.load_block_n,
+                           static_cast<int>(l2_weights.stride(-2)),
+                           config.swizzle_weights_mode);
     const auto tensor_map_l2_weights_sf = use_csf_scales ? tensor_map_l2_acts_sf : make_tma_sf_desc(
                                                            cute::UMMA::Major::MN, l2_weights_sf,
                                                            hidden, intermediate_hidden,
@@ -227,7 +242,7 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         to_string(l1_weights.scalar_type()) + ", " + (shared_first ? "true" : "false") + ", " +
             (use_csf_scales ? "true" : "false") + ", " + (is_gated ? "true" : "false") + ", " +
-            (with_post_norm ? "true" : "false")));
+            (with_post_norm ? "true" : "false") + ", " + (tiled_weights ? "true" : "false")));
 
     // Launch
     jit->launch(
