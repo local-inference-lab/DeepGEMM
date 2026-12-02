@@ -1079,7 +1079,8 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 *workspace.get_shared_l1_task_count_ptr() = 0;
                 *workspace.get_shared_l2_task_count_ptr() = 0;
                 if constexpr (kWithPostExpertNorm) {
-                    *workspace.get_post_norm_dirty_count_ptr(pn_buf) = num_tokens * kNumTopk;
+                    constexpr uint32_t kPostNormSlots = kNumTopk + (kNumSharedExperts > 0 ? 1u : 0u);
+                    *workspace.get_post_norm_dirty_count_ptr(pn_buf) = num_tokens * kPostNormSlots;
                     *workspace.get_post_norm_dirty_count_ptr(pn_buf ^ 1u) = 0u;
                     *workspace.get_post_norm_buf_idx_ptr() = pn_buf ^ 1u;
                 }
@@ -2204,25 +2205,23 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
                         *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
 
-                        // Accumulate per-route BF16 sum-of-squares for post-expert RMSNorm in combine.
+                        // Accumulate per-route (and optional shared) BF16 sum-of-squares for post-expert RMSNorm in combine.
                         if constexpr (kWithPostExpertNorm) {
-                            if (not task_info.is_shared()) {
-                                const auto bf_pairs = reinterpret_cast<const nv_bfloat162*>(&packed);
-                                float partial = 0.0f;
-                                #pragma unroll
-                                for (uint32_t q = 0; q < 4; ++ q) {
-                                    const float2 vf = __bfloat1622float2(bf_pairs[q]);
-                                    partial = __fmaf_rn(vf.x, vf.x, partial);
-                                    partial = __fmaf_rn(vf.y, vf.y, partial);
-                                }
-                                // 16-lane half-warp mask: the valid_m break can retire the other half-warp.
-                                const uint32_t row_mask = 0x0000ffffu << (16u * (lane_idx / 16u));
-                                #pragma unroll
-                                for (uint32_t d = 1; d < 16; d <<= 1)
-                                    partial += __shfl_xor_sync(row_mask, partial, d);
-                                if ((lane_idx & 15u) == 0u) {
-                                    atomicAdd(buffer.get_post_norm_sum_sq_ptr(pn_buf, dst_token_idx, dst_topk_idx), partial);
-                                }
+                            const auto bf_pairs = reinterpret_cast<const nv_bfloat162*>(&packed);
+                            float partial = 0.0f;
+                            #pragma unroll
+                            for (uint32_t q = 0; q < 4; ++ q) {
+                                const float2 vf = __bfloat1622float2(bf_pairs[q]);
+                                partial = __fmaf_rn(vf.x, vf.x, partial);
+                                partial = __fmaf_rn(vf.y, vf.y, partial);
+                            }
+                            // 16-lane half-warp mask: the valid_m break can retire the other half-warp.
+                            const uint32_t row_mask = 0x0000ffffu << (16u * (lane_idx / 16u));
+                            #pragma unroll
+                            for (uint32_t d = 1; d < 16; d <<= 1)
+                                partial += __shfl_xor_sync(row_mask, partial, d);
+                            if ((lane_idx & 15u) == 0u) {
+                                atomicAdd(buffer.get_post_norm_sum_sq_ptr(pn_buf, dst_token_idx, dst_topk_idx), partial);
                             }
                         }
                     }
@@ -2381,10 +2380,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     float slot_inv_rms = 1.0f;
                     float slot_weight = 1.0f;
                     if constexpr (kWithPostExpertNorm) {
-                        if (lane_idx < kNumTopk and ((total_mask >> lane_idx) & 1u)) {
+                        if (lane_idx < kNumSlots and ((total_mask >> lane_idx) & 1u)) {
                             const float sum_sq = *buffer.get_post_norm_sum_sq_ptr(pn_buf, token_idx, lane_idx);
                             slot_inv_rms = rsqrtf(sum_sq / static_cast<float>(kHidden) + post_norm_eps);
-                            slot_weight = __ldg(buffer.input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk + lane_idx);
+                            slot_weight = (lane_idx < kNumTopk)
+                                ? __ldg(buffer.input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk + lane_idx)
+                                : 1.0f;
                         }
                     }
                     #pragma unroll 1
@@ -2414,23 +2415,23 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                                 if ((total_mask >> k) & 1u) {
                                     const auto bf = reinterpret_cast<const nv_bfloat162*>(&v[u][k]);
                                     if constexpr (kWithPostExpertNorm) {
-                                        if (k < kNumTopk) {
-                                            const int expert_id = __shfl_sync(0xffffffffu, stored_topk_slot_idx, k);
-                                            const float inv_rms_k = __shfl_sync(0xffffffffu, slot_inv_rms, k);
-                                            const float weight_k = __shfl_sync(0xffffffffu, slot_weight, k);
-                                            const float* const scale_ptr = post_expert_norm_weight +
-                                                static_cast<size_t>(expert_id) * kHidden + elem_off;
-                                            #pragma unroll
-                                            for (uint32_t l = 0; l < 4; ++ l) {
-                                                const float2 vf = __bfloat1622float2(bf[l]);
-                                                const float2 sc = __ldg(reinterpret_cast<const float2*>(scale_ptr + l * 2));
-                                                const float2 normed = __bfloat1622float2(__float22bfloat162_rn(
-                                                    make_float2(vf.x * inv_rms_k * sc.x, vf.y * inv_rms_k * sc.y)));
-                                                r[l].x = __fmaf_rn(normed.x, weight_k, r[l].x);
-                                                r[l].y = __fmaf_rn(normed.y, weight_k, r[l].y);
-                                            }
-                                            continue;
+                                        const int expert_id = (k < kNumTopk)
+                                            ? __shfl_sync(0xffffffffu, stored_topk_slot_idx, k)
+                                            : static_cast<int>(kNumExpertsPerRank);
+                                        const float inv_rms_k = __shfl_sync(0xffffffffu, slot_inv_rms, k);
+                                        const float weight_k = __shfl_sync(0xffffffffu, slot_weight, k);
+                                        const float* const scale_ptr = post_expert_norm_weight +
+                                            static_cast<size_t>(expert_id) * kHidden + elem_off;
+                                        #pragma unroll
+                                        for (uint32_t l = 0; l < 4; ++ l) {
+                                            const float2 vf = __bfloat1622float2(bf[l]);
+                                            const float2 sc = __ldg(reinterpret_cast<const float2*>(scale_ptr + l * 2));
+                                            const float2 normed = __bfloat1622float2(__float22bfloat162_rn(
+                                                make_float2(vf.x * inv_rms_k * sc.x, vf.y * inv_rms_k * sc.y)));
+                                            r[l].x = __fmaf_rn(normed.x, weight_k, r[l].x);
+                                            r[l].y = __fmaf_rn(normed.y, weight_k, r[l].y);
                                         }
+                                        continue;
                                     }
                                     #pragma unroll
                                     for (uint32_t l = 0; l < 4; ++ l)
@@ -2475,10 +2476,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 float slot_inv_rms = 1.0f;
                 float slot_weight = 1.0f;
                 if constexpr (kWithPostExpertNorm) {
-                    if (lane_idx < kNumTopk and ((total_mask >> lane_idx) & 1u)) {
+                    if (lane_idx < kNumSlots and ((total_mask >> lane_idx) & 1u)) {
                         const float sum_sq = *buffer.get_post_norm_sum_sq_ptr(pn_buf, token_idx, lane_idx);
                         slot_inv_rms = rsqrtf(sum_sq / static_cast<float>(kHidden) + post_norm_eps);
-                        slot_weight = __ldg(buffer.input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk + lane_idx);
+                        slot_weight = (lane_idx < kNumTopk)
+                            ? __ldg(buffer.input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk + lane_idx)
+                            : 1.0f;
                     }
                 }
                 // all present slots' 4 channels of this lane in flight at once
@@ -2505,26 +2508,26 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         (order == 0 ? kNumTopk : order - 1) : order;
                     if ((total_mask >> k) & 1u) {
                         if constexpr (kWithPostExpertNorm) {
-                            if (k < kNumTopk) {
-                                const int expert_id = __shfl_sync(0xffffffffu, stored_topk_slot_idx, k);
-                                const float inv_rms_k = __shfl_sync(0xffffffffu, slot_inv_rms, k);
-                                const float weight_k = __shfl_sync(0xffffffffu, slot_weight, k);
-                                const float* const scale_ptr = post_expert_norm_weight +
-                                    static_cast<size_t>(expert_id) * kHidden + elem_off;
-                                const float2 vf0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v[k].x));
-                                const float2 vf1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v[k].y));
-                                const float2 sc0 = __ldg(reinterpret_cast<const float2*>(scale_ptr));
-                                const float2 sc1 = __ldg(reinterpret_cast<const float2*>(scale_ptr + 2));
-                                const float2 n0 = __bfloat1622float2(__float22bfloat162_rn(
-                                    make_float2(vf0.x * inv_rms_k * sc0.x, vf0.y * inv_rms_k * sc0.y)));
-                                const float2 n1 = __bfloat1622float2(__float22bfloat162_rn(
-                                    make_float2(vf1.x * inv_rms_k * sc1.x, vf1.y * inv_rms_k * sc1.y)));
-                                r0.x = __fmaf_rn(n0.x, weight_k, r0.x);
-                                r0.y = __fmaf_rn(n0.y, weight_k, r0.y);
-                                r1.x = __fmaf_rn(n1.x, weight_k, r1.x);
-                                r1.y = __fmaf_rn(n1.y, weight_k, r1.y);
-                                continue;
-                            }
+                            const int expert_id = (k < kNumTopk)
+                                ? __shfl_sync(0xffffffffu, stored_topk_slot_idx, k)
+                                : static_cast<int>(kNumExpertsPerRank);
+                            const float inv_rms_k = __shfl_sync(0xffffffffu, slot_inv_rms, k);
+                            const float weight_k = __shfl_sync(0xffffffffu, slot_weight, k);
+                            const float* const scale_ptr = post_expert_norm_weight +
+                                static_cast<size_t>(expert_id) * kHidden + elem_off;
+                            const float2 vf0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v[k].x));
+                            const float2 vf1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v[k].y));
+                            const float2 sc0 = __ldg(reinterpret_cast<const float2*>(scale_ptr));
+                            const float2 sc1 = __ldg(reinterpret_cast<const float2*>(scale_ptr + 2));
+                            const float2 n0 = __bfloat1622float2(__float22bfloat162_rn(
+                                make_float2(vf0.x * inv_rms_k * sc0.x, vf0.y * inv_rms_k * sc0.y)));
+                            const float2 n1 = __bfloat1622float2(__float22bfloat162_rn(
+                                make_float2(vf1.x * inv_rms_k * sc1.x, vf1.y * inv_rms_k * sc1.y)));
+                            r0.x = __fmaf_rn(n0.x, weight_k, r0.x);
+                            r0.y = __fmaf_rn(n0.y, weight_k, r0.y);
+                            r1.x = __fmaf_rn(n1.x, weight_k, r1.x);
+                            r1.y = __fmaf_rn(n1.y, weight_k, r1.y);
+                            continue;
                         }
                         ptx::accumulate(r0, *reinterpret_cast<const nv_bfloat162*>(&v[k].x));
                         ptx::accumulate(r1, *reinterpret_cast<const nv_bfloat162*>(&v[k].y));

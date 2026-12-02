@@ -505,7 +505,7 @@ static void fp8_fp4_mega_moe_tiered(
 
     if (post_expert_norm_weight.has_value()) {
         DG_HOST_ASSERT(post_expert_norm_weight->dim() == 2);
-        DG_HOST_ASSERT(post_expert_norm_weight->size(0) == num_experts);
+        DG_HOST_ASSERT(post_expert_norm_weight->size(0) == num_experts + (num_shared_experts > 0 ? 1 : 0));
         DG_HOST_ASSERT(post_expert_norm_weight->size(1) == hidden);
         DG_HOST_ASSERT(post_expert_norm_weight->scalar_type() == torch::kFloat32);
         DG_HOST_ASSERT(post_expert_norm_weight->is_contiguous());

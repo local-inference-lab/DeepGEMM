@@ -466,7 +466,8 @@ struct MegaMoEBuffer {
             bf16_token_layout, num_topk + (num_shared_experts > 0 ? 1u : 0u), num_max_tokens_per_rank,
             with_sf ? l2_sf_buffer.get_end_ptr() : l2_token_buffer.get_end_ptr());
 
-        const auto post_norm_sum_sq_layout = layout::Data(with_post_norm ? num_topk * sizeof(float) : 0u, false);
+        const uint32_t post_norm_slots = num_topk + (num_shared_experts > 0 ? 1u : 0u);
+        const auto post_norm_sum_sq_layout = layout::Data(with_post_norm ? post_norm_slots * sizeof(float) : 0u, false);
         post_norm_sum_sq_buffer = Buffer(
             post_norm_sum_sq_layout, with_post_norm ? 2u : 0u, num_max_tokens_per_rank,
             combine_token_buffer.get_end_ptr());
