@@ -87,6 +87,10 @@ struct alignas(128) MegaMoESignals {
 
     // Shared-expert signals
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
+
+    // Double-buffered post-expert RMSNorm sum-of-squares parity and dirty counts
+    uint32_t post_norm_buf_idx;
+    uint32_t post_norm_dirty_count[2];
 };
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Invalid control signal layout");
 
@@ -237,6 +241,16 @@ struct Workspace {
         return signals->shared_l2_full_count + block_idx;
     }
 
+    CUTLASS_DEVICE
+    uint32_t* get_post_norm_buf_idx_ptr() const {
+        return &signals->post_norm_buf_idx;
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_post_norm_dirty_count_ptr(const uint32_t& buf_idx) const {
+        return signals->post_norm_dirty_count + buf_idx;
+    }
+
     // For dispatch pulling
     CUTLASS_DEVICE
     uint32_t* get_src_token_topk_idx_ptr(
@@ -362,7 +376,9 @@ struct MegaMoEBuffer {
            l1_topk_weights_buffer,
            l2_token_buffer,
            l2_sf_buffer,
-           combine_token_buffer;
+           combine_token_buffer,
+           post_norm_sum_sq_buffer;
+    bool with_post_norm = false;
 
     CUTLASS_HOST_DEVICE
     MegaMoEBuffer(void* base,
@@ -375,7 +391,9 @@ struct MegaMoEBuffer {
                   const uint32_t& num_ring_tokens,
                   const uint32_t& num_sf_ring_tokens,
                   const bool& with_sf,
-                  const uint32_t& num_shared_experts = 0) {
+                  const uint32_t& num_shared_experts = 0,
+                  const bool& with_post_norm = false):
+        with_post_norm(with_post_norm) {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
@@ -447,11 +465,23 @@ struct MegaMoEBuffer {
         combine_token_buffer = Buffer(
             bf16_token_layout, num_topk + (num_shared_experts > 0 ? 1u : 0u), num_max_tokens_per_rank,
             with_sf ? l2_sf_buffer.get_end_ptr() : l2_token_buffer.get_end_ptr());
+
+        const uint32_t post_norm_slots = num_topk + (num_shared_experts > 0 ? 1u : 0u);
+        const auto post_norm_sum_sq_layout = layout::Data(with_post_norm ? post_norm_slots * sizeof(float) : 0u, false);
+        post_norm_sum_sq_buffer = Buffer(
+            post_norm_sum_sq_layout, with_post_norm ? 2u : 0u, num_max_tokens_per_rank,
+            combine_token_buffer.get_end_ptr());
+    }
+
+    CUTLASS_DEVICE
+    float* get_post_norm_sum_sq_ptr(const uint32_t& buf_idx, const uint32_t& token_idx = 0, const uint32_t& topk_idx = 0) const {
+        return post_norm_sum_sq_buffer.get_rank_buffer(buf_idx).get_data_buffer(token_idx).get_base_ptr<float>() + topk_idx;
     }
 
     CUTLASS_HOST_DEVICE
     int64_t get_num_bytes() const {
-        return static_cast<uint8_t*>(combine_token_buffer.get_end_ptr())
+        void* const end_ptr = with_post_norm ? post_norm_sum_sq_buffer.get_end_ptr() : combine_token_buffer.get_end_ptr();
+        return static_cast<uint8_t*>(end_ptr)
                - reinterpret_cast<uint8_t*>(workspace.signals);
     }
 };

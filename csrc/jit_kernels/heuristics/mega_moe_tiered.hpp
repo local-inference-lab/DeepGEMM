@@ -108,7 +108,8 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
     const int& num_dispatch_warps, const int& num_epilogue_warps,
     const deep_gemm::MmaKind& mma_kind,
-    const bool& use_csf_scales = false) {
+    const bool& use_csf_scales = false,
+    const bool& is_gated = true) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -127,7 +128,8 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
 
     // C/D output region: max of L1 output staging and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
-    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m * (block_n / 2) * kNumTMAStoreStages * deep_gemm::get_num_mma_elem_bytes(mma_kind);
+    const int l1_out_block_n = is_gated ? (block_n / 2) : block_n;
+    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m * l1_out_block_n * kNumTMAStoreStages * deep_gemm::get_num_mma_elem_bytes(mma_kind);
     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
@@ -139,9 +141,9 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
     // + schedule task publish full/empty barriers + drp_slot_map barrier + csf_barrier.
     const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2 + 2) * 8;
 
-    // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
-    const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
-        store_block_m * num_epilogue_warps * static_cast<int>(sizeof(float)) : 0;
+    // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange (1x1 float2 placeholder when non-gated).
+    const int smem_amax_reduction = (is_gated and is_mma_with_sf(mma_kind)) ?
+        store_block_m * num_epilogue_warps * static_cast<int>(sizeof(float)) : static_cast<int>(sizeof(float2));
 
     // Tensor memory pointer + 16B-aligned SMEM mirror of active_slot_map
     const int smem_tmem_and_slot_map = 16 + num_experts_per_rank * static_cast<int>(sizeof(int32_t));
@@ -183,7 +185,8 @@ static MegaMoEConfig get_tiered_mega_moe_config(
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
     const deep_gemm::MmaKind& mma_kind,
-    const bool& use_csf_scales = false) {
+    const bool& use_csf_scales = false,
+    const bool& is_gated = true) {
 
     // Block config
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
@@ -218,7 +221,7 @@ static MegaMoEConfig get_tiered_mega_moe_config(
         block_m, block_n, block_k, num_bytes_per_pull, store_block_m,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
-        mma_kind, use_csf_scales);
+        mma_kind, use_csf_scales, is_gated);
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
