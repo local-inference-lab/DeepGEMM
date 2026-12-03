@@ -45,7 +45,11 @@ static void sm100_fp8_fp4_mega_moe_tiered(
     const std::optional<torch::Tensor>& sparse_act_cnt = std::nullopt,
     const std::optional<torch::Tensor>& sparse_act_val = std::nullopt,
     const std::optional<torch::Tensor>& sparse_block_meta = std::nullopt,
-    const std::optional<torch::Tensor>& sparse_num_blocks = std::nullopt
+    const std::optional<torch::Tensor>& sparse_num_blocks = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_tile_done = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_ready_chunks = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_ready_chunk_tail = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_published_blocks = std::nullopt
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -201,6 +205,10 @@ static void sm100_fp8_fp4_mega_moe_tiered(
     void* sparse_act_val_ptr = sparse_act_val.has_value() ? sparse_act_val->data_ptr() : nullptr;
     int32_t* sparse_block_meta_ptr = sparse_block_meta.has_value() ? sparse_block_meta->data_ptr<int32_t>() : nullptr;
     int32_t* sparse_num_blocks_ptr = sparse_num_blocks.has_value() ? sparse_num_blocks->data_ptr<int32_t>() : nullptr;
+    int32_t* sparse_tile_done_ptr = sparse_tile_done.has_value() ? sparse_tile_done->data_ptr<int32_t>() : nullptr;
+    int32_t* sparse_ready_chunks_ptr = sparse_ready_chunks.has_value() ? sparse_ready_chunks->data_ptr<int32_t>() : nullptr;
+    int32_t* sparse_ready_chunk_tail_ptr = sparse_ready_chunk_tail.has_value() ? sparse_ready_chunk_tail->data_ptr<int32_t>() : nullptr;
+    int32_t* sparse_published_blocks_ptr = sparse_published_blocks.has_value() ? sparse_published_blocks->data_ptr<int32_t>() : nullptr;
 
     const int max_device_sms = jit->device.get_num_sms();
     DG_HOST_ASSERT(num_sms_override == 0 or (0 < num_sms_override and num_sms_override <= max_device_sms));
@@ -263,7 +271,7 @@ static void __instantiate_kernel() {{
             .grid_dim = dim3(num_sms, 1, 1),
             .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
             .cluster_dim = dim3(2, 1, 1),
-            .enable_pdl = runtime->get_pdl(),
+            .enable_pdl = runtime->get_pdl() or (sparse_ready_chunks_ptr != nullptr),
         },
         y.data_ptr(),
         cumulative_local_expert_recv_stats_ptr,
@@ -293,7 +301,11 @@ static void __instantiate_kernel() {{
         sparse_act_cnt_ptr,
         sparse_act_val_ptr,
         sparse_block_meta_ptr,
-        sparse_num_blocks_ptr);
+        sparse_num_blocks_ptr,
+        sparse_tile_done_ptr,
+        sparse_ready_chunks_ptr,
+        sparse_ready_chunk_tail_ptr,
+        sparse_published_blocks_ptr);
 }
 
 } // namespace deep_gemm

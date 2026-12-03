@@ -422,7 +422,11 @@ static void fp8_fp4_mega_moe_tiered(
     const std::optional<torch::Tensor>& sparse_act_cnt = std::nullopt,
     const std::optional<torch::Tensor>& sparse_act_val = std::nullopt,
     const std::optional<torch::Tensor>& sparse_block_meta = std::nullopt,
-    const std::optional<torch::Tensor>& sparse_num_blocks = std::nullopt
+    const std::optional<torch::Tensor>& sparse_num_blocks = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_tile_done = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_ready_chunks = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_ready_chunk_tail = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_published_blocks = std::nullopt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -581,7 +585,11 @@ static void fp8_fp4_mega_moe_tiered(
             sparse_act_cnt,
             sparse_act_val,
             sparse_block_meta,
-            sparse_num_blocks);
+            sparse_num_blocks,
+            sparse_tile_done,
+            sparse_ready_chunks,
+            sparse_ready_chunk_tail,
+            sparse_published_blocks);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -621,7 +629,11 @@ static void register_apis(pybind11::module_& m) {
           pybind11::arg("sparse_act_cnt") = std::nullopt,
           pybind11::arg("sparse_act_val") = std::nullopt,
           pybind11::arg("sparse_block_meta") = std::nullopt,
-          pybind11::arg("sparse_num_blocks") = std::nullopt);
+          pybind11::arg("sparse_num_blocks") = std::nullopt,
+          pybind11::arg("sparse_tile_done") = std::nullopt,
+          pybind11::arg("sparse_ready_chunks") = std::nullopt,
+          pybind11::arg("sparse_ready_chunk_tail") = std::nullopt,
+          pybind11::arg("sparse_published_blocks") = std::nullopt);
     m.def("bf16_mega_moe", &bf16_mega_moe);
 }
 

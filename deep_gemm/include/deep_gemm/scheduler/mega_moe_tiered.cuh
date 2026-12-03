@@ -457,8 +457,10 @@ struct MegaMoEScheduler {
 
         num_total_m_blocks = get_num_total_pool_blocks();
         if constexpr (kL1Only) {
-            if (blockIdx.x == 0 and ptx::get_lane_idx() == 0 and sparse_num_blocks_ptr != nullptr)
-                *sparse_num_blocks_ptr = static_cast<int32_t>(num_total_m_blocks);
+            if (blockIdx.x == 0 and ptx::get_lane_idx() == 0 and sparse_num_blocks_ptr != nullptr) {
+                const int32_t packed_nb = static_cast<int32_t>(num_total_m_blocks + 1u);
+                asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(sparse_num_blocks_ptr), "r"(packed_nb) : "memory");
+            }
         }
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, kNumSMs / 2);

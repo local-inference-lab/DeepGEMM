@@ -224,7 +224,11 @@ def fp8_fp4_mega_moe_tiered(y: torch.Tensor,
                             sparse_act_cnt: Optional[torch.Tensor] = None,
                             sparse_act_val: Optional[torch.Tensor] = None,
                             sparse_block_meta: Optional[torch.Tensor] = None,
-                            sparse_num_blocks: Optional[torch.Tensor] = None):
+                            sparse_num_blocks: Optional[torch.Tensor] = None,
+                            sparse_tile_done: Optional[torch.Tensor] = None,
+                            sparse_ready_chunks: Optional[torch.Tensor] = None,
+                            sparse_ready_chunk_tail: Optional[torch.Tensor] = None,
+                            sparse_published_blocks: Optional[torch.Tensor] = None):
     _C.fp8_fp4_mega_moe_tiered(
         y,
         l1_weights, l2_weights,
@@ -245,7 +249,9 @@ def fp8_fp4_mega_moe_tiered(y: torch.Tensor,
         tiled_weights,
         l1_only_sparse,
         sparse_act_idx, sparse_act_cnt, sparse_act_val,
-        sparse_block_meta, sparse_num_blocks
+        sparse_block_meta, sparse_num_blocks,
+        sparse_tile_done, sparse_ready_chunks,
+        sparse_ready_chunk_tail, sparse_published_blocks
     )
 
 

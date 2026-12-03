@@ -319,7 +319,11 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             int32_t* sparse_act_cnt = nullptr,
                             nv_bfloat16* sparse_act_val = nullptr,
                             int32_t* sparse_block_meta = nullptr,
-                            int32_t* sparse_num_blocks = nullptr) {
+                            int32_t* sparse_num_blocks = nullptr,
+                            int32_t* sparse_tile_done = nullptr,
+                            int32_t* sparse_ready_chunks = nullptr,
+                            int32_t* sparse_ready_chunk_tail = nullptr,
+                            int32_t* sparse_published_blocks = nullptr) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -671,6 +675,14 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // Grid sync index assignments (dispatch and epilogue use separate counters to avoid conflicts)
     constexpr uint32_t kDispatchGridSyncIndex = 0;
     constexpr uint32_t kEpilogueGridSyncIndex = 1;
+
+    // Early PDL trigger for pipelined L1 || sparse down_proj: all CTAs are already resident on their SMs
+    // and past dep_wait, so dependent sparse down_proj CTAs can immediately launch onto remaining free SMs.
+    if constexpr (kL1OnlySparse and not kIsGated) {
+        if (sparse_ready_chunks != nullptr and thread_idx == 0) {
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+    }
 
     // Different warp roles
     if (warp_idx < kNumDispatchWarps) {
@@ -1331,6 +1343,43 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         cache_meta[3] = l1_sig;
                         cache_meta[4] = l2_sig;
                         cache_meta[0] = kDrpCsfCacheTag;
+                    }
+                    __syncwarp();
+                }
+            } else if constexpr (kL1OnlySparse) {
+                // Only clone L1 weight and L1 SF descriptors (slots 0 and 1); cache signatures in unused slot 2.
+                const uint64_t base0 = reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats + 2)[0];
+                const uint64_t base1 = reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats + 2)[1];
+                const uint64_t l1_sig = reinterpret_cast<const uint64_t*>(&tensor_map_l1_weights)[1];
+                const uint64_t sf_sig = reinterpret_cast<const uint64_t*>(&tensor_map_l1_weights_sf)[1];
+                uint64_t* const cache_meta = reinterpret_cast<uint64_t*>(drp_desc + 2);
+                constexpr uint64_t kDrpL1CacheTag = 0x4452504C315346ULL;
+                const bool drp_cached =
+                    (drp_tbl != 0ull) &&
+                    (cache_meta[0] == kDrpL1CacheTag) &&
+                    (cache_meta[1] == base0) &&
+                    (cache_meta[2] == base1) &&
+                    (cache_meta[3] == l1_sig) &&
+                    (cache_meta[4] == sf_sig);
+                if (not drp_cached) {
+                    reinterpret_cast<uint32_t*>(drp_desc + 0)[lane] = reinterpret_cast<const uint32_t*>(&tensor_map_l1_weights)[lane];
+                    reinterpret_cast<uint32_t*>(drp_desc + 1)[lane] = reinterpret_cast<const uint32_t*>(&tensor_map_l1_weights_sf)[lane];
+                    __syncwarp();
+                    if (lane < 2u) {
+                        const uint64_t base = (lane == 0u) ? base0 : base1;
+                        asm volatile("tensormap.replace.tile.global_address.global.b1024.b64 [%0], %1;"
+                                     :: "l"(reinterpret_cast<uint64_t>(drp_desc + lane)), "l"(base) : "memory");
+                    }
+                    __syncwarp();
+                    ptx::tensor_map_release_gpu();
+                    if (lane < 2u)
+                        ptx::tensor_map_acquire_gpu(drp_desc + lane);
+                    if (drp_tbl != 0ull and lane == 0u) {
+                        cache_meta[1] = base0;
+                        cache_meta[2] = base1;
+                        cache_meta[3] = l1_sig;
+                        cache_meta[4] = sf_sig;
+                        cache_meta[0] = kDrpL1CacheTag;
                     }
                     __syncwarp();
                 }
@@ -1999,8 +2048,42 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             }
                         }
                         ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                        if (epilogue_warp_idx == 0 and cute::elect_one_sync())
+                        if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                             ptx::red_add(workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
+                            if (sparse_tile_done != nullptr and sparse_ready_chunks != nullptr) {
+                                int32_t prev = 0;
+                                asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
+                                             : "=r"(prev)
+                                             : "l"(sparse_tile_done + pool_block_idx)
+                                             : "memory");
+                                if (prev == static_cast<int32_t>(L1_SHAPE_N / BLOCK_N) - 1) {
+                                    int32_t k_tot = 0;
+                                    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                                                 : "=r"(k_tot)
+                                                 : "l"(sparse_act_cnt + pool_block_idx)
+                                                 : "memory");
+                                    const int32_t n_chunks = (k_tot + 63) >> 6;
+                                    if (n_chunks > 0) {
+                                        int32_t c_base = 0;
+                                        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;"
+                                                     : "=r"(c_base)
+                                                     : "l"(sparse_ready_chunk_tail), "r"(n_chunks)
+                                                     : "memory");
+                                        for (int32_t c = 0; c < n_chunks; ++c) {
+                                            const int32_t packed_plus1 = ((static_cast<int32_t>(pool_block_idx) << 8) | c) + 1;
+                                            asm volatile("st.release.gpu.global.s32 [%0], %1;"
+                                                         :: "l"(sparse_ready_chunks + c_base + c), "r"(packed_plus1)
+                                                         : "memory");
+                                        }
+                                    }
+                                    int32_t pub_prev = 0;
+                                    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
+                                                 : "=r"(pub_prev)
+                                                 : "l"(sparse_published_blocks)
+                                                 : "memory");
+                                }
+                            }
+                        }
                         __syncwarp();
                       }
                     }
