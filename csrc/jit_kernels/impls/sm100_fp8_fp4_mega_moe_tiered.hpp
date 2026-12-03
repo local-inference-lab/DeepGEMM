@@ -39,7 +39,13 @@ static void sm100_fp8_fp4_mega_moe_tiered(
     const bool& is_gated = true,
     const std::optional<torch::Tensor>& post_expert_norm_weight = std::nullopt,
     const float& post_norm_eps = 1e-12f,
-    const bool& tiled_weights = false
+    const bool& tiled_weights = false,
+    const bool& l1_only_sparse = false,
+    const std::optional<torch::Tensor>& sparse_act_idx = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_act_cnt = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_act_val = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_block_meta = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_num_blocks = std::nullopt
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -109,7 +115,7 @@ static void sm100_fp8_fp4_mega_moe_tiered(
                                                         config.sf_block_m, kGranK,
                                                         1, 0, 0, false,
                                                         sf_smem_outer_dim, static_cast<int>(l2_acts_sf.stride(-1)));
-    const auto tensor_map_l2_weights = tiled_weights
+    const auto tensor_map_l2_weights = l1_only_sparse ? tensor_map_l1_weights : (tiled_weights
         ? make_tma_2d_desc(l2_weights,
                            config.block_k,
                            num_experts_per_rank * (hidden / config.load_block_n) * (intermediate_hidden / config.block_k) * config.load_block_n,
@@ -120,8 +126,8 @@ static void sm100_fp8_fp4_mega_moe_tiered(
                            intermediate_hidden, num_experts_per_rank * hidden,
                            config.block_k, config.load_block_n,
                            static_cast<int>(l2_weights.stride(-2)),
-                           config.swizzle_weights_mode);
-    const auto tensor_map_l2_weights_sf = use_csf_scales ? tensor_map_l2_acts_sf : make_tma_sf_desc(
+                           config.swizzle_weights_mode));
+    const auto tensor_map_l2_weights_sf = (use_csf_scales or l1_only_sparse) ? tensor_map_l2_acts_sf : make_tma_sf_desc(
                                                            cute::UMMA::Major::MN, l2_weights_sf,
                                                            hidden, intermediate_hidden,
                                                            config.block_n, kGranK,
@@ -190,6 +196,11 @@ static void sm100_fp8_fp4_mega_moe_tiered(
     const float* post_expert_norm_weight_ptr = nullptr;
     if (post_expert_norm_weight.has_value())
         post_expert_norm_weight_ptr = post_expert_norm_weight->data_ptr<float>();
+    uint16_t* sparse_act_idx_ptr = sparse_act_idx.has_value() ? reinterpret_cast<uint16_t*>(sparse_act_idx->data_ptr()) : nullptr;
+    int32_t* sparse_act_cnt_ptr = sparse_act_cnt.has_value() ? sparse_act_cnt->data_ptr<int32_t>() : nullptr;
+    void* sparse_act_val_ptr = sparse_act_val.has_value() ? sparse_act_val->data_ptr() : nullptr;
+    int32_t* sparse_block_meta_ptr = sparse_block_meta.has_value() ? sparse_block_meta->data_ptr<int32_t>() : nullptr;
+    int32_t* sparse_num_blocks_ptr = sparse_num_blocks.has_value() ? sparse_num_blocks->data_ptr<int32_t>() : nullptr;
 
     const int max_device_sms = jit->device.get_num_sms();
     DG_HOST_ASSERT(num_sms_override == 0 or (0 < num_sms_override and num_sms_override <= max_device_sms));
@@ -242,7 +253,8 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         to_string(l1_weights.scalar_type()) + ", " + (shared_first ? "true" : "false") + ", " +
             (use_csf_scales ? "true" : "false") + ", " + (is_gated ? "true" : "false") + ", " +
-            (with_post_norm ? "true" : "false") + ", " + (tiled_weights ? "true" : "false")));
+            (with_post_norm ? "true" : "false") + ", " + (tiled_weights ? "true" : "false") + ", " +
+            (l1_only_sparse ? "true" : "false")));
 
     // Launch
     jit->launch(
@@ -276,7 +288,12 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_weights,
         tensor_map_shared_l2_weights_sf,
         post_expert_norm_weight_ptr,
-        post_norm_eps);
+        post_norm_eps,
+        sparse_act_idx_ptr,
+        sparse_act_cnt_ptr,
+        sparse_act_val_ptr,
+        sparse_block_meta_ptr,
+        sparse_num_blocks_ptr);
 }
 
 } // namespace deep_gemm

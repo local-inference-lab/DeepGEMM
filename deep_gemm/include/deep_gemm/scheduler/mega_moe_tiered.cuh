@@ -196,6 +196,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSMs, uint32_t kNumRanks,
           uint32_t kNumRingBlocks,
           uint32_t kNumSharedExperts = 0,
+          bool kL1Only = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -371,6 +372,12 @@ struct MegaMoEScheduler {
         drp_slot_barrier = slot_barrier;
     }
 
+    // Optional output pointer for total active M-blocks (written by blockIdx.x == 0 lane 0 when kL1Only).
+    int32_t* sparse_num_blocks_ptr = nullptr;
+    CUTLASS_DEVICE void use_sparse_num_blocks(int32_t* ptr) {
+        sparse_num_blocks_ptr = ptr;
+    }
+
     // Fair first wave (fast-dispatch calls): shared task totals and count of valid publishes by this scheduler.
     // Routed HBM L1/L2 totals are derived directly from drp_hbm_blocks (drp_hbm_blocks * kNumL1Clusters / kNumL2Clusters).
     uint32_t fair_published = 0;
@@ -382,7 +389,7 @@ struct MegaMoEScheduler {
         return cute::min(ptx::ld_volatile(workspace.get_shared_l1_task_count_ptr()), fair_s1) +
                cute::min(ptx::ld_volatile(workspace.get_shared_l2_task_count_ptr()), fair_s2) +
                cute::min(ptx::ld_volatile(workspace.get_l1_task_count_ptr()), drp_hbm_blocks * kNumL1Clusters) +
-               cute::min(ptx::ld_volatile(workspace.get_l2_task_count_ptr()), drp_hbm_blocks * kNumL2Clusters);
+               (kL1Only ? 0u : cute::min(ptx::ld_volatile(workspace.get_l2_task_count_ptr()), drp_hbm_blocks * kNumL2Clusters));
     }
     // Before a claim: the second one waits until every cluster has one task (or all tasks are taken)
     CUTLASS_DEVICE void fair_gate() {
@@ -397,7 +404,7 @@ struct MegaMoEScheduler {
         const uint32_t fair_clusters = kNumSMs / 2 - (drp_active ? drp_lane_n : 0u);
         const uint32_t target = cute::min(
             fair_clusters,
-            fair_s1 + fair_s2 + drp_hbm_blocks * (kNumL1Clusters + kNumL2Clusters));
+            fair_s1 + fair_s2 + drp_hbm_blocks * (kNumL1Clusters + (kL1Only ? 0u : kNumL2Clusters)));
         const uint64_t t0 = drp_now();
         while (fair_claimed() < target) {
             if (drp_now() - t0 > DRP_SPIN_NS) {
@@ -449,6 +456,10 @@ struct MegaMoEScheduler {
         __syncwarp();
 
         num_total_m_blocks = get_num_total_pool_blocks();
+        if constexpr (kL1Only) {
+            if (blockIdx.x == 0 and ptx::get_lane_idx() == 0 and sparse_num_blocks_ptr != nullptr)
+                *sparse_num_blocks_ptr = static_cast<int32_t>(num_total_m_blocks);
+        }
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, kNumSMs / 2);
         const uint32_t min_l1_warmup_waves = get_num_l1_warmup_waves(
@@ -497,7 +508,7 @@ struct MegaMoEScheduler {
             const uint32_t host_blocks = __reduce_add_sync(0xffffffff, cold_blocks);
             if (host_blocks != 0 and drp_lane_n != 0) {
                 drp_h1 = host_blocks * kNumL1Clusters;
-                drp_h2 = host_blocks * kNumL2Clusters;
+                drp_h2 = kL1Only ? 0u : (host_blocks * kNumL2Clusters);
                 drp_hbm_blocks = num_total_m_blocks - host_blocks;
                 drp_state = drp_is_lane ? 0u : 2u;
             } else {
@@ -599,27 +610,40 @@ struct MegaMoEScheduler {
                     chosen_shape_k = L1_SHAPE_K;
                     chosen_filter = 1;
                 } else {
-                    drp_state = 1;
+                    drp_state = kL1Only ? 2u : 1u;
                 }
             }
-            if (chosen_phase == BlockPhase::None and drp_state == 1) {
-                // Every cold L1 task is claimed by now (this lane drained drp_cnt1), so cold L2 starts immediately without
-                // waiting for HBM L1 waves; each L2 K-block still waits on L2KBlockDependency in the consumer warp.
-                const uint32_t idx = get_next_task_idx(drp_cnt2);
-                if (idx < drp_h2) {
-                    chosen_phase = BlockPhase::Linear2;
-                    chosen_task_idx = idx;
-                    chosen_num_clusters = kNumL2Clusters;
-                    chosen_shape_n = L2_SHAPE_N;
-                    chosen_shape_k = L2_SHAPE_K;
-                    chosen_filter = 1;
-                } else {
-                    drp_state = 2;
+            if constexpr (not kL1Only) {
+                if (chosen_phase == BlockPhase::None and drp_state == 1) {
+                    // Every cold L1 task is claimed by now (this lane drained drp_cnt1), so cold L2 starts immediately without
+                    // waiting for HBM L1 waves; each L2 K-block still waits on L2KBlockDependency in the consumer warp.
+                    const uint32_t idx = get_next_task_idx(drp_cnt2);
+                    if (idx < drp_h2) {
+                        chosen_phase = BlockPhase::Linear2;
+                        chosen_task_idx = idx;
+                        chosen_num_clusters = kNumL2Clusters;
+                        chosen_shape_n = L2_SHAPE_N;
+                        chosen_shape_k = L2_SHAPE_K;
+                        chosen_filter = 1;
+                    } else {
+                        drp_state = 2;
+                    }
                 }
             }
         }
         if (chosen_phase == BlockPhase::None) {
             const int hbm_filter = (drp_h1 != 0) ? 0 : -1;
+            if constexpr (kL1Only) {
+                const uint32_t l1_task_idx = get_next_task_idx(workspace.get_l1_task_count_ptr());
+                if (l1_task_idx >= drp_hbm_blocks * kNumL1Clusters)
+                    return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
+                chosen_phase = BlockPhase::Linear1;
+                chosen_task_idx = l1_task_idx;
+                chosen_num_clusters = kNumL1Clusters;
+                chosen_shape_n = L1_SHAPE_N;
+                chosen_shape_k = L1_SHAPE_K;
+                chosen_filter = hbm_filter;
+            } else {
             while (true) {
                 if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {
                     // One local L1 task per scheduler; globally this is one CTA-pair wave.
@@ -657,6 +681,7 @@ struct MegaMoEScheduler {
                     need_l2_wait = true;
                     break;
                 }
+            }
             }
         }
 

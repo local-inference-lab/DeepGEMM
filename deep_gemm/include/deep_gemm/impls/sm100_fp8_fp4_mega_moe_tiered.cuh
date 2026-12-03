@@ -272,6 +272,7 @@ template <
     bool kIsGated = true,
     bool kWithPostExpertNorm = false,
     bool kTiledWeights = false,
+    bool kL1OnlySparse = false,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIsGated ? kIntermediateHidden * 2 : kIntermediateHidden,
     uint32_t L1_SHAPE_K = kHidden,
@@ -313,7 +314,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf,
                             const float* post_expert_norm_weight,
-                            const float post_norm_eps) {
+                            const float post_norm_eps,
+                            uint16_t* sparse_act_idx = nullptr,
+                            int32_t* sparse_act_cnt = nullptr,
+                            nv_bfloat16* sparse_act_val = nullptr,
+                            int32_t* sparse_block_meta = nullptr,
+                            int32_t* sparse_num_blocks = nullptr) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -590,7 +596,8 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
         kNumRingBlocks,
-        kNumSharedExperts>(
+        kNumSharedExperts,
+        kL1OnlySparse>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -1810,6 +1817,8 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
 
         // Do mainloop by the leader CTA
         if (is_leader_cta) {
+            if constexpr (kL1OnlySparse)
+                scheduler.use_sparse_num_blocks(sparse_num_blocks);
             if (fast_dispatch)
                 scheduler.use_local_counts(fd_counts, get_fd_ready());
             if (r1_flag)  // dsv41 R1: the scheduler's early-shared-weights wait spins on the router's flag too
@@ -1896,6 +1905,181 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             uint32_t n_idx = n_block_idx * BLOCK_N;
 
             if (task_info.block_phase == sched::tiered::BlockPhase::Linear1 or task_info.block_phase == sched::tiered::BlockPhase::SharedLinear1) {
+                if constexpr (kL1OnlySparse and not kIsGated) {
+                    constexpr bool kSparseCompactCapable = (BLOCK_M == 16) and (WG_BLOCK_M == 8) and (STORE_BLOCK_M == 8);
+                    constexpr uint32_t kMetaStride = 258u;
+                    auto relu2_pack_bf16 = [](uint32_t a_bits, uint32_t b_bits) -> uint32_t {
+                        float2 f = {__uint_as_float(a_bits), __uint_as_float(b_bits)};
+                        float2 v = __bfloat1622float2(__float22bfloat162_rn(f));
+                        v.x = fmaxf(v.x, 0.0f);
+                        v.y = fmaxf(v.y, 0.0f);
+                        nv_bfloat162 out = __float22bfloat162_rn(__fmul2_rn(v, v));
+                        return *reinterpret_cast<uint32_t*>(&out);
+                    };
+
+                    bool did_compact = false;
+                    if constexpr (kSparseCompactCapable) {
+                      if (sparse_act_idx != nullptr and sparse_act_cnt != nullptr) {
+                        did_compact = true;
+                        // Decode/verify (T <= 32, BLOCK_M == 16, WG_BLOCK_M == 8, STORE_BLOCK_M == 8).
+                        if (epilogue_wg_idx * WG_BLOCK_M < valid_m) {
+                            uint32_t tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M;
+                            uint32_t values[ATOM_M];
+                            cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
+                                                                   values[0], values[1], values[2], values[3]);
+                            cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
+                                                                   values[4], values[5], values[6], values[7]);
+                            cutlass::arch::fence_view_async_tmem_load();
+                            ptx::tcgen05_before_thread_sync();
+                            shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+
+                            uint32_t row = lane_idx % 8;
+                            uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
+                            const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                                (warp_idx_in_wg / 2) * STORE_BLOCK_M * kSwizzleCDMode +
+                                row * (kNumBankGroupBytes * 8) +
+                                (col ^ row) * kNumBankGroupBytes;
+                            ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
+                                relu2_pack_bf16(values[0], values[1]),
+                                relu2_pack_bf16(values[2], values[3]),
+                                relu2_pack_bf16(values[4], values[5]),
+                                relu2_pack_bf16(values[6], values[7]),
+                                smem_ptr
+                            );
+                        } else {
+                            ptx::tcgen05_before_thread_sync();
+                            shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+                        }
+                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+
+                        if (epilogue_wg_idx == 0) {
+                            // Record block metadata once from n_block_idx == 0.
+                            if (n_block_idx == 0 and epilogue_thread_idx == 0) {
+                                int32_t* meta = sparse_block_meta + static_cast<size_t>(pool_block_idx) * kMetaStride;
+                                meta[0] = static_cast<int32_t>(task_info.local_expert_idx);
+                                meta[1] = static_cast<int32_t>(valid_m);
+                                for (uint32_t r = 0; r < valid_m; ++ r) {
+                                    const auto src_m = *workspace.get_token_src_metadata_ptr(pool_m_idx + r);
+                                    meta[2 + r] = static_cast<int32_t>((src_m.token_idx << 8) | src_m.topk_idx);
+                                }
+                            }
+
+                            // 128 threads = 1 thread per neuron c in [0..127] within n_block_idx.
+                            const uint32_t c = epilogue_thread_idx;
+                            const uint32_t half_n = c >> 6;
+                            const uint32_t bg = (c >> 3) & 7u;
+                            const uint32_t elem = c & 7u;
+                            nv_bfloat16 vals[BLOCK_M];
+                            bool active = false;
+                            for (uint32_t r = 0; r < valid_m; ++ r) {
+                                const uint32_t wg = r >> 3;
+                                const uint32_t row_r = r & 7u;
+                                const uint8_t* ptr = reinterpret_cast<const uint8_t*>(shared_storage.smem_d.l2[wg]) +
+                                    half_n * STORE_BLOCK_M * kSwizzleCDMode +
+                                    row_r * kSwizzleCDMode +
+                                    (bg ^ row_r) * kNumBankGroupBytes;
+                                const nv_bfloat16 v = reinterpret_cast<const nv_bfloat16*>(ptr)[elem];
+                                vals[r] = v;
+                                active = active or ((__bfloat16_as_ushort(v) & 0x7FFFu) != 0u);
+                            }
+                            const uint32_t mask = __ballot_sync(0xffffffffu, active);
+                            if (mask != 0u) {
+                                uint32_t base = 0u;
+                                if (lane_idx == 0)
+                                    base = static_cast<uint32_t>(atomicAdd(sparse_act_cnt + pool_block_idx, static_cast<int32_t>(__popc(mask))));
+                                base = __shfl_sync(0xffffffffu, base, 0);
+                                if (active) {
+                                    const uint32_t pos = base + __popc(mask & ((1u << lane_idx) - 1u));
+                                    const size_t entry = static_cast<size_t>(pool_block_idx) * L1_SHAPE_N + pos;
+                                    sparse_act_idx[entry] = static_cast<uint16_t>(n_idx + c);
+                                    nv_bfloat16* dst = sparse_act_val + entry * BLOCK_M;
+                                    for (uint32_t r = 0; r < valid_m; ++ r)
+                                        dst[r] = vals[r];
+                                }
+                            }
+                        }
+                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+                        if (epilogue_warp_idx == 0 and cute::elect_one_sync())
+                            ptx::red_add(workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
+                        __syncwarp();
+                      }
+                    }
+                    if (not did_compact) {
+                        // Prefill (T > 32): stream dense BF16 ReLU2 directly to sparse_act_val[pool_m_idx + m, n].
+                        DG_STATIC_ASSERT(STORE_BLOCK_M % 8 == 0, "Invalid store M");
+                        constexpr uint32_t kNumRowsPerWarp = STORE_BLOCK_M / 8;
+                        if (n_block_idx == 0 and epilogue_thread_idx == 0) {
+                            int32_t* meta = sparse_block_meta + static_cast<size_t>(pool_block_idx) * kMetaStride;
+                            meta[0] = static_cast<int32_t>(task_info.local_expert_idx);
+                            meta[1] = static_cast<int32_t>(valid_m);
+                        }
+                        #pragma unroll
+                        for (uint32_t s = 0; s < WG_BLOCK_M / STORE_BLOCK_M; ++ s) {
+                            if (epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M >= valid_m) {
+                                ptx::tcgen05_before_thread_sync();
+                                shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+                                break;
+                            }
+                            #pragma unroll
+                            for (uint32_t i = 0; i < STORE_BLOCK_M / ATOM_M; ++ i) {
+                                uint32_t tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
+                                uint32_t values[ATOM_M];
+                                cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
+                                                                       values[0], values[1], values[2], values[3]);
+                                cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
+                                                                       values[4], values[5], values[6], values[7]);
+                                cutlass::arch::fence_view_async_tmem_load();
+                                if (i == 0 and s > 0)
+                                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                                if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == STORE_BLOCK_M / ATOM_M - 1) {
+                                    ptx::tcgen05_before_thread_sync();
+                                    shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+                                }
+                                uint32_t row = lane_idx % 8;
+                                uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
+                                const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                                    (warp_idx_in_wg / 2) * STORE_BLOCK_M * kSwizzleCDMode +
+                                    i * ATOM_M * kSwizzleCDMode +
+                                    row * (kNumBankGroupBytes * 8) +
+                                    (col ^ row) * kNumBankGroupBytes;
+                                ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
+                                    relu2_pack_bf16(values[0], values[1]),
+                                    relu2_pack_bf16(values[2], values[3]),
+                                    relu2_pack_bf16(values[4], values[5]),
+                                    relu2_pack_bf16(values[6], values[7]),
+                                    smem_ptr
+                                );
+                            }
+                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                            const uint32_t row_in_atom = (warp_idx_in_wg * 2 + lane_idx / 16) % ATOM_M;
+                            const uint32_t bank_group_idx = lane_idx % 8;
+                            #pragma unroll
+                            for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
+                                const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
+                                const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                                if (m_idx_in_block >= valid_m)
+                                    break;
+                                if (n_block_idx == 0 and (lane_idx % 16) == 0) {
+                                    const auto src_m = *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
+                                    sparse_block_meta[static_cast<size_t>(pool_block_idx) * kMetaStride + 2u + m_idx_in_block] =
+                                        static_cast<int32_t>((src_m.token_idx << 8) | src_m.topk_idx);
+                                }
+                                const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                                    (lane_idx % 16 / 8) * STORE_BLOCK_M * kSwizzleCDMode +
+                                    row_in_store * kSwizzleCDMode +
+                                    (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
+                                const auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
+                                float4* dst = reinterpret_cast<float4*>(
+                                    sparse_act_val + static_cast<size_t>(pool_m_idx + m_idx_in_block) * L1_SHAPE_N + n_idx) + (lane_idx % 16);
+                                *dst = packed;
+                            }
+                        }
+                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+                        if (epilogue_warp_idx == 0 and cute::elect_one_sync())
+                            ptx::red_add(workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
+                        __syncwarp();
+                    }
+                } else {
                 if (not task_info.is_shared()) {
                     // Wait L2 block empty
                     const auto l2_empty_ptr = workspace.get_l2_empty_count_ptr(ring_block_idx);
@@ -2161,6 +2345,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     }
                 }
                 __syncwarp();
+                }  // end else (not kL1OnlySparse)
             } else {
                 // Increment L2 empty count for this physical slot (one per N block)
                 if (not task_info.is_shared()) {
@@ -2420,7 +2605,9 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
 
         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
         const auto grid_idx = ptx::get_grid_idx() + 1;
-        if constexpr (kNumRanks == 1) {
+        if constexpr (kL1OnlySparse) {
+            // L1-only sparse mode skips the L2 combine loop; dependent sparse down_proj kernel runs next.
+        } else if constexpr (kNumRanks == 1) {
             // W6 lane-parallel combine (tools/megamoe_fast_combine_patch.py)
             constexpr uint32_t kPieceChannels = 128;
             constexpr uint32_t kNumPieces = kHidden / kPieceChannels;
