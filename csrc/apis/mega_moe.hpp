@@ -38,10 +38,12 @@ get_symm_buffer_size_for_mega_moe(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const std::string& mma_type, const std::string& activation,
-    const int& num_shared_experts = 0) {
+    const int& num_shared_experts = 0,
+    const bool& with_post_norm = false) {
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
-    DG_HOST_ASSERT(activation == "swiglu");
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "relu2");
     DG_HOST_ASSERT(num_shared_experts >= 0);
+    const bool is_gated = (activation == "swiglu");
 
     // Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
     // TODO: we temporarily assume the SM count is consistent with the runtime value
@@ -58,7 +60,7 @@ get_symm_buffer_size_for_mega_moe(
     for (const auto& block_m: layout::kCandidateBlockM) {
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
         const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
-            num_pool_blocks, num_sms, hidden, intermediate_hidden);
+            num_pool_blocks, num_sms, hidden, intermediate_hidden, is_gated);
         num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
     }
     num_ring_tokens = math::align(num_ring_tokens, layout::kLCMCandidateBlockM);
@@ -82,7 +84,7 @@ get_symm_buffer_size_for_mega_moe(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens, with_sf,
-        num_shared_experts
+        num_shared_experts, with_post_norm
     );
 
     // Check SF buffer requirements
@@ -411,7 +413,20 @@ static void fp8_fp4_mega_moe_tiered(
     const float& activation_alpha,
     const float& activation_beta,
     const bool& shared_first,
-    const int& num_sms_override
+    const int& num_sms_override,
+    const std::optional<torch::Tensor>& post_expert_norm_weight = std::nullopt,
+    const float& post_norm_eps = 1e-12f,
+    const bool& tiled_weights = false,
+    const bool& l1_only_sparse = false,
+    const std::optional<torch::Tensor>& sparse_act_idx = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_act_cnt = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_act_val = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_block_meta = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_num_blocks = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_tile_done = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_ready_chunks = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_ready_chunk_tail = std::nullopt,
+    const std::optional<torch::Tensor>& sparse_published_blocks = std::nullopt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -419,7 +434,8 @@ static void fp8_fp4_mega_moe_tiered(
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DG_HOST_ASSERT(activation == "swiglu");
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "relu2");
+    const bool is_gated = (activation == "swiglu");
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
 
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
@@ -445,20 +461,30 @@ static void fp8_fp4_mega_moe_tiered(
     DG_HOST_ASSERT(std::isfinite(activation_beta));
 
     DG_HOST_ASSERT(get_major_type_ab(l1_weights) == cute::UMMA::Major::K);
-    DG_HOST_ASSERT(get_major_type_ab(l2_weights) == cute::UMMA::Major::K);
     const auto arch_major = jit->device.get_arch_major();
-    const auto [l1_hbm_rows, intermediate_hidden_2, hidden] =
+    const auto [l1_hbm_rows, l1_n, hidden] =
         check_grouped_ab_fp8_fp4(l1_weights, cute::UMMA::Major::K, arch_major);
-    const auto [l2_hbm_rows, hidden_, intermediate_hidden] =
-        check_grouped_ab_fp8_fp4(l2_weights, cute::UMMA::Major::K, arch_major);
     const auto weight_dtype = l1_weights.scalar_type();
     DG_HOST_ASSERT(weight_dtype == torch::kFloat8_e4m3fn or weight_dtype == kPackedFP4);
-    DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
+    int intermediate_hidden = is_gated ? (l1_n / 2) : l1_n;
+    if (not l1_only_sparse) {
+        DG_HOST_ASSERT(get_major_type_ab(l2_weights) == cute::UMMA::Major::K);
+        const auto [l2_hbm_rows, hidden_, intermediate_hidden_] =
+            check_grouped_ab_fp8_fp4(l2_weights, cute::UMMA::Major::K, arch_major);
+        DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
+        DG_HOST_ASSERT(l2_hbm_rows == expected_hbm_rows);
+        DG_HOST_ASSERT(hidden == hidden_);
+        intermediate_hidden = intermediate_hidden_;
+        DG_HOST_ASSERT(l2_weights.is_contiguous());
+    } else {
+        DG_HOST_ASSERT(not is_gated);
+        DG_HOST_ASSERT(sparse_act_val.has_value() and sparse_block_meta.has_value() and sparse_num_blocks.has_value());
+    }
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
-    DG_HOST_ASSERT(l1_hbm_rows == expected_hbm_rows and l2_hbm_rows == expected_hbm_rows);
-    DG_HOST_ASSERT(hidden == hidden_);
-    DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
-    DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
+    DG_HOST_ASSERT(l1_hbm_rows == expected_hbm_rows);
+    const int expected_l1_n = is_gated ? (2 * intermediate_hidden) : intermediate_hidden;
+    DG_HOST_ASSERT(l1_n == expected_l1_n);
+    DG_HOST_ASSERT(l1_weights.is_contiguous());
 
     constexpr int kGranMN = 1, kGranK = 32;
     const bool use_csf_scales = (l1_weights_sf.numel() == 0 and l2_weights_sf.numel() == 0);
@@ -466,10 +492,11 @@ static void fp8_fp4_mega_moe_tiered(
         DG_HOST_ASSERT(control.has_value());
         DG_HOST_ASSERT(weight_dtype == kPackedFP4);
     } else {
-        check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
+        check_sf_layout(l1_weights_sf, expected_l1_n, hidden, kGranMN, kGranK,
                         expected_hbm_rows, true, false, torch::kInt);
-        check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
-                        expected_hbm_rows, true, false, torch::kInt);
+        if (not l1_only_sparse)
+            check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
+                            expected_hbm_rows, true, false, torch::kInt);
     }
 
     int num_shared_experts = 0, shared_intermediate_hidden = 0;
@@ -479,10 +506,11 @@ static void fp8_fp4_mega_moe_tiered(
         std::tie(shared_l2_weights, shared_l2_weights_sf) = shared_l2_weights_tuple_opt.value();
         shared_intermediate_hidden = static_cast<int>(shared_l2_weights.size(1));
         num_shared_experts = shared_intermediate_hidden / intermediate_hidden;
+        const int expected_shared_l1_n = is_gated ? (shared_intermediate_hidden * 2) : shared_intermediate_hidden;
 
         DG_HOST_ASSERT(shared_intermediate_hidden % intermediate_hidden == 0);
         DG_HOST_ASSERT(shared_l1_weights.dim() == 2 and shared_l2_weights.dim() == 2);
-        DG_HOST_ASSERT(shared_l1_weights.size(0) == shared_intermediate_hidden * 2);
+        DG_HOST_ASSERT(shared_l1_weights.size(0) == expected_shared_l1_n);
         DG_HOST_ASSERT(shared_l1_weights.size(1) == hidden);
         DG_HOST_ASSERT(shared_l2_weights.size(0) == hidden);
         DG_HOST_ASSERT(shared_l1_weights.scalar_type() == torch::kFloat8_e4m3fn);
@@ -490,10 +518,20 @@ static void fp8_fp4_mega_moe_tiered(
         DG_HOST_ASSERT(shared_l1_weights.is_contiguous() and shared_l2_weights.is_contiguous());
         DG_HOST_ASSERT(get_major_type_ab(shared_l1_weights) == cute::UMMA::Major::K);
         DG_HOST_ASSERT(get_major_type_ab(shared_l2_weights) == cute::UMMA::Major::K);
-        check_sf_layout(shared_l1_weights_sf, shared_intermediate_hidden * 2, hidden, kGranMN, kGranK,
+        check_sf_layout(shared_l1_weights_sf, expected_shared_l1_n, hidden, kGranMN, kGranK,
                         std::nullopt, true, false, torch::kInt);
         check_sf_layout(shared_l2_weights_sf, hidden, shared_intermediate_hidden, kGranMN, kGranK,
                         std::nullopt, true, false, torch::kInt);
+    }
+
+    if (post_expert_norm_weight.has_value()) {
+        DG_HOST_ASSERT(post_expert_norm_weight->dim() == 2);
+        DG_HOST_ASSERT(post_expert_norm_weight->size(0) == num_experts + (num_shared_experts > 0 ? 1 : 0));
+        DG_HOST_ASSERT(post_expert_norm_weight->size(1) == hidden);
+        DG_HOST_ASSERT(post_expert_norm_weight->scalar_type() == torch::kFloat32);
+        DG_HOST_ASSERT(post_expert_norm_weight->is_contiguous());
+        DG_HOST_ASSERT(post_expert_norm_weight->device() == y.device());
+        DG_HOST_ASSERT(std::isfinite(post_norm_eps) and post_norm_eps >= 0.0f);
     }
 
     if (control.has_value()) {
@@ -508,7 +546,7 @@ static void fp8_fp4_mega_moe_tiered(
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         weight_dtype == torch::kFloat8_e4m3fn ? "fp8xfp8" : "fp8xfp4",
-        activation, num_shared_experts
+        activation, num_shared_experts, post_expert_norm_weight.has_value()
     );
     DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
 
@@ -537,7 +575,21 @@ static void fp8_fp4_mega_moe_tiered(
             activation_clamp, activation_alpha, activation_beta,
             fast_math,
             shared_first,
-            num_sms_override);
+            num_sms_override,
+            is_gated,
+            post_expert_norm_weight,
+            post_norm_eps,
+            tiled_weights,
+            l1_only_sparse,
+            sparse_act_idx,
+            sparse_act_cnt,
+            sparse_act_val,
+            sparse_block_meta,
+            sparse_num_blocks,
+            sparse_tile_done,
+            sparse_ready_chunks,
+            sparse_ready_chunk_tail,
+            sparse_published_blocks);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -549,9 +601,39 @@ static void fp8_fp4_mega_moe_tiered(
 static void register_apis(pybind11::module_& m) {
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_block_m_for_mega_moe", &get_block_m_for_mega_moe);
-    m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe);
+    m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
+          pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
+          pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_topk"),
+          pybind11::arg("hidden"), pybind11::arg("intermediate_hidden"),
+          pybind11::arg("mma_type"), pybind11::arg("activation"),
+          pybind11::arg("num_shared_experts") = 0,
+          pybind11::arg("with_post_norm") = false);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe);
-    m.def("fp8_fp4_mega_moe_tiered", &fp8_fp4_mega_moe_tiered);
+    m.def("fp8_fp4_mega_moe_tiered", &fp8_fp4_mega_moe_tiered,
+          pybind11::arg("y"), pybind11::arg("l1_weights_tuple"), pybind11::arg("l2_weights_tuple"),
+          pybind11::arg("shared_l1_weights_tuple_opt"), pybind11::arg("shared_l2_weights_tuple_opt"),
+          pybind11::arg("control"), pybind11::arg("sym_buffer"),
+          pybind11::arg("sym_buffer_ptrs"), pybind11::arg("rank_idx"),
+          pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_experts"),
+          pybind11::arg("host_rows"), pybind11::arg("hbm_slots"),
+          pybind11::arg("num_topk"), pybind11::arg("recipe"),
+          pybind11::arg("activation"), pybind11::arg("activation_clamp_opt"),
+          pybind11::arg("fast_math"), pybind11::arg("activation_alpha"),
+          pybind11::arg("activation_beta"), pybind11::arg("shared_first"),
+          pybind11::arg("num_sms_override"),
+          pybind11::arg("post_expert_norm_weight") = std::nullopt,
+          pybind11::arg("post_norm_eps") = 1e-12f,
+          pybind11::arg("tiled_weights") = false,
+          pybind11::arg("l1_only_sparse") = false,
+          pybind11::arg("sparse_act_idx") = std::nullopt,
+          pybind11::arg("sparse_act_cnt") = std::nullopt,
+          pybind11::arg("sparse_act_val") = std::nullopt,
+          pybind11::arg("sparse_block_meta") = std::nullopt,
+          pybind11::arg("sparse_num_blocks") = std::nullopt,
+          pybind11::arg("sparse_tile_done") = std::nullopt,
+          pybind11::arg("sparse_ready_chunks") = std::nullopt,
+          pybind11::arg("sparse_ready_chunk_tail") = std::nullopt,
+          pybind11::arg("sparse_published_blocks") = std::nullopt);
     m.def("bf16_mega_moe", &bf16_mega_moe);
 }
 
