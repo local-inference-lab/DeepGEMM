@@ -2032,19 +2032,33 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                                 active = active or ((__bfloat16_as_ushort(v) & 0x7FFFu) != 0u);
                             }
                             const uint32_t mask = __ballot_sync(0xffffffffu, active);
-                            if (mask != 0u) {
-                                uint32_t base = 0u;
-                                if (lane_idx == 0)
-                                    base = static_cast<uint32_t>(atomicAdd(sparse_act_cnt + pool_block_idx, static_cast<int32_t>(__popc(mask))));
-                                base = __shfl_sync(0xffffffffu, base, 0);
-                                if (active) {
-                                    const uint32_t pos = base + __popc(mask & ((1u << lane_idx) - 1u));
-                                    const size_t entry = static_cast<size_t>(pool_block_idx) * L1_SHAPE_N + pos;
-                                    sparse_act_idx[entry] = static_cast<uint16_t>(n_idx + c);
-                                    nv_bfloat16* dst = sparse_act_val + entry * BLOCK_M;
-                                    for (uint32_t r = 0; r < valid_m; ++ r)
-                                        dst[r] = vals[r];
-                                }
+                            const uint32_t warp_cnt = __popc(mask);
+                            // Deterministic tile-canonical compaction: reuse first 16 bytes of smem_d.l2[0]
+                            // (all 128 threads already hold vals[] in registers) for a zero-atomic 4-warp scan.
+                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx);
+                            uint32_t* warp_cnts = reinterpret_cast<uint32_t*>(shared_storage.smem_d.l2[0]);
+                            if (lane_idx == 0)
+                                warp_cnts[warp_idx_in_wg] = warp_cnt;
+                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx);
+                            uint32_t base = 0u;
+                            #pragma unroll
+                            for (uint32_t w = 0; w < 4; ++ w) {
+                                if (w < warp_idx_in_wg)
+                                    base += warp_cnts[w];
+                            }
+                            const uint32_t tile_total = warp_cnts[0] + warp_cnts[1] + warp_cnts[2] + warp_cnts[3];
+                            if (active) {
+                                const uint32_t pos = n_idx + base + __popc(mask & ((1u << lane_idx) - 1u));
+                                const size_t entry = static_cast<size_t>(pool_block_idx) * L1_SHAPE_N + pos;
+                                sparse_act_idx[entry] = static_cast<uint16_t>(n_idx + c);
+                                nv_bfloat16* dst = sparse_act_val + entry * BLOCK_M;
+                                for (uint32_t r = 0; r < valid_m; ++ r)
+                                    dst[r] = vals[r];
+                            }
+                            if (epilogue_thread_idx == 0) {
+                                constexpr size_t kNumSparseTiles = L1_SHAPE_N / BLOCK_N;
+                                sparse_act_cnt[static_cast<size_t>(pool_block_idx) * kNumSparseTiles + n_block_idx] =
+                                    static_cast<int32_t>(tile_total);
                             }
                         }
                         ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
@@ -2057,23 +2071,34 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                                              : "l"(sparse_tile_done + pool_block_idx)
                                              : "memory");
                                 if (prev == static_cast<int32_t>(L1_SHAPE_N / BLOCK_N) - 1) {
-                                    int32_t k_tot = 0;
-                                    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
-                                                 : "=r"(k_tot)
-                                                 : "l"(sparse_act_cnt + pool_block_idx)
-                                                 : "memory");
-                                    const int32_t n_chunks = (k_tot + 63) >> 6;
+                                    constexpr int32_t kNumSparseTiles = static_cast<int32_t>(L1_SHAPE_N / BLOCK_N);
+                                    DG_STATIC_ASSERT(kNumSparseTiles <= 32, "Too many sparse tiles for uint32 mask");
+                                    uint32_t non_empty_mask = 0u;
+                                    for (int32_t t = 0; t < kNumSparseTiles; ++t) {
+                                        int32_t t_cnt = 0;
+                                        asm volatile("ld.acquire.gpu.global.s32 %0, [%1];"
+                                                     : "=r"(t_cnt)
+                                                     : "l"(sparse_act_cnt + static_cast<size_t>(pool_block_idx) * kNumSparseTiles + t)
+                                                     : "memory");
+                                        if (t_cnt > 0)
+                                            non_empty_mask |= (1u << t);
+                                    }
+                                    const int32_t n_chunks = __popc(non_empty_mask);
                                     if (n_chunks > 0) {
                                         int32_t c_base = 0;
                                         asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;"
                                                      : "=r"(c_base)
                                                      : "l"(sparse_ready_chunk_tail), "r"(n_chunks)
                                                      : "memory");
-                                        for (int32_t c = 0; c < n_chunks; ++c) {
-                                            const int32_t packed_plus1 = ((static_cast<int32_t>(pool_block_idx) << 8) | c) + 1;
-                                            asm volatile("st.release.gpu.global.s32 [%0], %1;"
-                                                         :: "l"(sparse_ready_chunks + c_base + c), "r"(packed_plus1)
-                                                         : "memory");
+                                        int32_t out_idx = 0;
+                                        for (int32_t t = 0; t < kNumSparseTiles; ++t) {
+                                            if (non_empty_mask & (1u << t)) {
+                                                const int32_t packed_plus1 = ((static_cast<int32_t>(pool_block_idx) << 8) | t) + 1;
+                                                asm volatile("st.release.gpu.global.s32 [%0], %1;"
+                                                             :: "l"(sparse_ready_chunks + c_base + out_idx), "r"(packed_plus1)
+                                                             : "memory");
+                                                ++out_idx;
+                                            }
                                         }
                                     }
                                     int32_t pub_prev = 0;
