@@ -118,11 +118,12 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
     // Always multicast on A
     const int load_block_m = block_m / 2;
 
-    // Dispatch region
+    // Dispatch region (when use_csf_scales, Warp 3 is repurposed as a dedicated CSF decode warp)
+    const int active_dispatch_warps = use_csf_scales ? (num_dispatch_warps - 1) : num_dispatch_warps;
     const int smem_expert_count_size = align(
         num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
     const int smem_send_buffers_size = align(
-        static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes()),
+        static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), active_dispatch_warps, 1).get_num_bytes()),
         kSmemAlignment);
     const int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
 
@@ -138,8 +139,8 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
     const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(sched::TaskInfo<true>));
 
     // Barriers (stage-independent): dispatch + tensor memory full/empty + combine (2 per epilogue warp)
-    // + schedule task publish full/empty barriers + drp_slot_map barrier + csf_barrier.
-    const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2 + 2) * 8;
+    // + schedule task publish full/empty barriers + drp_slot_map barrier.
+    const int smem_barriers = (active_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2 + 1) * 8;
 
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange (1x1 float2 placeholder when non-gated).
     const int smem_amax_reduction = (is_gated and is_mma_with_sf(mma_kind)) ?
@@ -148,7 +149,7 @@ static std::pair<int, int> tiered_pipeline_config_for_mega_moe(
     // Tensor memory pointer + 16B-aligned SMEM mirror of active_slot_map
     const int smem_tmem_and_slot_map = 16 + num_experts_per_rank * static_cast<int>(sizeof(int32_t));
 
-    // Inline 1-bit CSF packet + overflow SMEM buffers (only when use_csf_scales is enabled)
+    // Inline 1-bit CSF packet + overflow staging SMEM (single-buffered per cluster, 4032 B max)
     const int max_k_blocks = std::max(hidden, intermediate_hidden) / block_k;
     const int csf_pkt_bytes = 128 + max_k_blocks * 64 + 16 + 256;
     const int csf_ovf_bytes = 256 * static_cast<int>(sizeof(uint32_t));
