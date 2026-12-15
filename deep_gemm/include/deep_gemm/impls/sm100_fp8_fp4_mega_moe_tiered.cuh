@@ -619,7 +619,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // a word that nothing writes before the scheduler has read it (fd_ready below).
     constexpr bool kFdPadFlag = (kNumExperts % 256) != 0;
     constexpr bool kFastDispatchPossible = kNumRanks == 1;
-    const bool fast_dispatch = kFastDispatchPossible and num_tokens <= 64;
+    const bool fast_dispatch = kFastDispatchPossible and num_tokens <= 256;
     // All-token head: reads shared_l1_acts directly without 1D TMA pull/scatter when the entire batch fits one BLOCK_M tile.
     const bool allt_head = kHasShared and fast_dispatch and
         ((BLOCK_M == 16 and num_tokens <= 16) or (BLOCK_M == 32 and num_tokens <= 32));
@@ -1672,7 +1672,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
                     } else if (fast_dispatch) {
-                        // dsv41 H6: decode-sized call (T <= 64): each routed weight / SF tile is read once per launch,
+                        // Decode/verify calls (T <= 256): each routed weight / SF tile is read once per launch,
                         // so its L2 lines are evict-first and do not displace the reused data (tokens, SFA, L1 outputs,
                         // combine rows), as DeepGEMM 2.8's nvfp4 MegaMoE does for decode-shaped calls
                         constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
