@@ -447,6 +447,11 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // Scheduler configs
     constexpr uint32_t kNumScheduleStages = 2;
     constexpr uint32_t kNumScheduleConsumerThreads = 2 * kNumEpilogueThreads;
+    // When kUseCsfScales, Warp 3 (the last warp of Warpgroup 0) is dedicated purely to inline 1-bit CSF
+    // scale decoding on both CTAs, completely decoupled from Warp 5 B-TMA and Leader Warp 7 scheduler.
+    constexpr uint32_t kNumActiveDispatchWarps = kUseCsfScales ? (kNumDispatchWarps - 1u) : kNumDispatchWarps;
+    constexpr uint32_t kNumActiveDispatchThreads = kNumActiveDispatchWarps * 32u;
+    DG_STATIC_ASSERT(kNumActiveDispatchWarps >= 2, "Not enough active dispatch warps");
 
     // Shared memory sizes
     // NOTES: FP8 CD output for L1 (2 TMA stages: BLOCK_N/2 gated or BLOCK_N non-gated), BF16 output for L2 (no TMA, single stage)
@@ -460,7 +465,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
 
     struct SharedStorage {
         alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
-        alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumBytesPerPull];
+        alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumActiveDispatchWarps][kNumBytesPerPull];
         union {
             alignas(kSharedMemoryAlignment) cutlass::float_e4m3_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_OUT_BLOCK_N];
             alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M * BLOCK_N];
@@ -471,7 +476,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         uint32_t smem_sfb[kNumStages][SF_BLOCK_N * (BLOCK_K / 128)];
         float2 amax_reduction[kIsGated ? kNumEpilogueWarps : 1][kIsGated ? AMAX_REDUCTION_WARP_BUFFER_SIZE : 1];
         task_info_t task_infos[kNumScheduleStages];
-        Barrier dispatch_barriers[kNumDispatchWarps];
+        Barrier dispatch_barriers[kNumActiveDispatchWarps];
         Barrier full_barriers[kNumStages];
         Barrier empty_barriers[kNumStages];
         Barrier tmem_full_barriers[kNumEpilogueStages];
@@ -494,7 +499,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // Send buffers
     constexpr auto pull_layout = layout::Data(kNumBytesPerPull);
     const auto smem_send_buffers = layout::Buffer(
-        pull_layout, kNumDispatchWarps, 1,
+        pull_layout, kNumActiveDispatchWarps, 1,
         static_cast<void*>(shared_storage.dispatch_send_buffer));
 
     // Tensor memory size
@@ -521,14 +526,14 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             // dsv41 E1: at kNumExperts % 256 == 0 the fast-dispatch ready flag is outside the cleared counts (one of
             // two words, chosen per call below)
             if constexpr ((kNumExperts % 256) == 0) {
-                reinterpret_cast<uint32_t*>(shared_storage.dispatch_send_buffer[kNumDispatchWarps - 1])[kNumBytesPerPull / 4 - 1] = 0u;
+                reinterpret_cast<uint32_t*>(shared_storage.dispatch_send_buffer[kNumActiveDispatchWarps - 1])[kNumBytesPerPull / 4 - 1] = 0u;
                 reinterpret_cast<uint32_t*>(&shared_storage.smem_d)[sizeof(shared_storage.smem_d) / 4 - 1] = 0u;
             }
         }
     } else if (warp_idx == 1) {
         // Init m-barriers for dispatch
         #pragma unroll
-        for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
+        for (uint32_t i = lane_idx; i < kNumActiveDispatchWarps; i += 32)
             shared_storage.dispatch_barriers[i].init(1);
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 2) {
@@ -536,8 +541,8 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         if (cute::elect_one_sync()) {
             #pragma unroll
             for (uint32_t i = 0; i < kNumStages; ++ i) {
-                // Arrive at 2 CTAs, A + B
-                shared_storage.full_barriers[i].init(2 * 2);
+                // Arrive at 2 CTAs: A + B (+ dedicated Warp-3 CSF decode warp when kUseCsfScales)
+                shared_storage.full_barriers[i].init(kUseCsfScales ? (2 * 3) : (2 * 2));
                 shared_storage.empty_barriers[i].init(1);
             }
             #pragma unroll
@@ -614,7 +619,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // a word that nothing writes before the scheduler has read it (fd_ready below).
     constexpr bool kFdPadFlag = (kNumExperts % 256) != 0;
     constexpr bool kFastDispatchPossible = kNumRanks == 1;
-    const bool fast_dispatch = kFastDispatchPossible and num_tokens <= 64;
+    const bool fast_dispatch = kFastDispatchPossible and num_tokens <= 256;
     // All-token head: reads shared_l1_acts directly without 1D TMA pull/scatter when the entire batch fits one BLOCK_M tile.
     const bool allt_head = kHasShared and fast_dispatch and
         ((BLOCK_M == 16 and num_tokens <= 16) or (BLOCK_M == 32 and num_tokens <= 32));
@@ -637,7 +642,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     // hold pulls). The dispatch warps never spin on it (they did the counting), so a later epilogue write is harmless.
     const auto get_fd_ready = [&]() -> uint32_t* {
         return kFdPadFlag ? fd_counts + kNumExperts :  // alignment padding (cleared with the counts)
-            allt_head ? reinterpret_cast<uint32_t*>(shared_storage.dispatch_send_buffer[kNumDispatchWarps - 1]) + kNumBytesPerPull / 4 - 1 :
+            allt_head ? reinterpret_cast<uint32_t*>(shared_storage.dispatch_send_buffer[kNumActiveDispatchWarps - 1]) + kNumBytesPerPull / 4 - 1 :
                         reinterpret_cast<uint32_t*>(&shared_storage.smem_d) + sizeof(shared_storage.smem_d) / 4 - 1;
     };
 
@@ -685,7 +690,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
     }
 
     // Different warp roles
-    if (warp_idx < kNumDispatchWarps) {
+    if (warp_idx < kNumActiveDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
         // W6 peer3 fold: SM 0's cleanup waits and advances for armed calls (has[0] is reset only by that cleanup)
@@ -698,7 +703,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             const int32_t* const src = cumulative_local_expert_recv_stats + 16;
             if constexpr ((kNumExpertsPerRank % 4) == 0) {
                 if ((reinterpret_cast<uintptr_t>(src) & 0xfu) == 0u) {
-                    for (uint32_t i = thread_idx; i < kNumExpertsPerRank / 4; i += kNumDispatchThreads) {
+                    for (uint32_t i = thread_idx; i < kNumExpertsPerRank / 4; i += kNumActiveDispatchThreads) {
                         int4 v;
                         asm volatile("ld.global.cg.v4.s32 {%0,%1,%2,%3}, [%4];"
                                      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -706,20 +711,20 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                         reinterpret_cast<int4*>(shared_storage.drp_slot_map)[i] = v;
                     }
                 } else {
-                    for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumDispatchThreads) {
+                    for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumActiveDispatchThreads) {
                         int32_t v;
                         asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(src + i));
                         shared_storage.drp_slot_map[i] = v;
                     }
                 }
             } else {
-                for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumDispatchThreads) {
+                for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumActiveDispatchThreads) {
                     int32_t v;
                     asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(src + i));
                     shared_storage.drp_slot_map[i] = v;
                 }
             }
-            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx);
             if (thread_idx == 0) {
                 ptx::fence_acq_rel_cta();
                 shared_storage.drp_slot_map_barrier.arrive();
@@ -733,9 +738,9 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             // TODO: figure out better unrolling
             // Now, `unroll` is better than `unroll 8`
             #pragma unroll
-            for (uint32_t i = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp;
+            for (uint32_t i = (sm_idx * kNumActiveDispatchWarps + warp_idx) * kNumTokensPerWarp;
                  i < num_tokens;
-                 i += kNumSMs * kNumDispatchWarps * kNumTokensPerWarp) {
+                 i += kNumSMs * kNumActiveDispatchWarps * kNumTokensPerWarp) {
                 // Allocate slots for each token-topk
                 int expert_idx = -1;
                 if (i + (lane_idx / kNumTopk) < num_tokens and lane_idx < kNumActivateLanes) {
@@ -753,12 +758,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             scheduler.use_local_counts(fd_counts, fd_ready);
             // Every SM counts all the call's routes itself: no send-count atomics, grid syncs or barrier
             const int64_t* fd_topk = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
-            for (uint32_t i = thread_idx; i < num_tokens * kNumTopk; i += kNumDispatchThreads) {
+            for (uint32_t i = thread_idx; i < num_tokens * kNumTopk; i += kNumActiveDispatchThreads) {
                 const int64_t e = fd_topk[i];
                 if (e >= 0)
                     atomicAdd_block(fd_counts + e, 1);
             }
-            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx);
             if (thread_idx == 0) {
                 __threadfence_block();
                 *reinterpret_cast<volatile uint32_t*>(fd_ready) = 1u;
@@ -766,22 +771,22 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             // Combine readiness tags this launch's grid index, as the stock dispatch pushes it
             if (sm_idx == 0 and thread_idx < kNumRanks)
                 *sym_buffer.map(workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = ptx::get_grid_idx() + 1;
-            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx);
         } else {
         // Count experts' tokens
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
            atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
         });
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx);
 
         // Get SM offset (~6.5 us)
         #pragma unroll
-        for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+        for (uint32_t i = thread_idx; i < kNumExperts; i += kNumActiveDispatchThreads) {
             const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[i]);
             shared_storage.expert_token_count[i] = static_cast<uint32_t>(
                 ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
         }
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx);
 
         // Write source indices (~2 us with 512 tokens)
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
@@ -795,19 +800,19 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         // Grid sync
         comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
             workspace, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
+            [=]() { ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx); }
         );
 
         // Write expert count
         if (sm_idx == 0) {
             // Push this launch's grid index to every peer for tagging combine readiness; +1 differs from a zeroed workspace
-            DG_STATIC_ASSERT(kNumRanks <= kNumDispatchThreads, "Insufficient threads for the grid index push");
+            DG_STATIC_ASSERT(kNumRanks <= kNumActiveDispatchThreads, "Insufficient threads for the grid index push");
             if (thread_idx < kNumRanks)
                 *sym_buffer.map(workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = ptx::get_grid_idx() + 1;
             __syncwarp();
 
             #pragma unroll
-            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumActiveDispatchThreads) {
                 const auto dst_rank_idx = i / kNumExpertsPerRank;
                 const auto dst_local_expert_idx = i % kNumExpertsPerRank;
                 const auto expert_status = *workspace.get_expert_send_count_ptr(i);
@@ -819,20 +824,20 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     expert_status);
             }
         }
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx);
 
         // Barrier before pulling
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumActiveDispatchThreads,
                              kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
             workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+            [=]() { ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx); },
             /* After the grid sync above, there is no more writes by other SMs (except 0) */ false,
             /* After the NVLink barrier, there is a grid sync */ true
         );
         }
 
         // Ensure the epilogue barrier cannot run with the pull barrier
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        ptx::sync_unaligned(kNumActiveDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Pull token data and SF from remote ranks into local L1 buffer
         uint32_t pull_mbarrier_phase = 0;
@@ -849,9 +854,9 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         // Wait token data arrival (dsv41 E1: under fast dispatch these warps did the counting, synced above)
         scheduler.fetch_expert_recv_count(fast_dispatch);
 
-        constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+        constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumActiveDispatchWarps;
         if (not allt_head)
-        for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
+        for (uint32_t token_idx = sm_idx * kNumActiveDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
             // Advance expert until within the range
             int old_expert_idx = current_expert_idx;
             while (token_idx >= expert_end_idx) {
@@ -1076,12 +1081,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
 
         // Clean workspace for the next usage, and also do cumulative stats
         // NOTES: it is overlapped with combine reduction epilogue
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        ptx::sync_unaligned(kNumActiveDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Zero the inactive sum-of-squares buffer (dirtied by the previous call) while combine reads the active one.
         if constexpr (kWithPostExpertNorm) {
             float* const prev_sum_sq = buffer.get_post_norm_sum_sq_ptr(pn_buf ^ 1u);
-            for (uint32_t i = sm_idx * kNumDispatchThreads + thread_idx; i < pn_prev_dirty; i += kNumSMs * kNumDispatchThreads)
+            for (uint32_t i = sm_idx * kNumActiveDispatchThreads + thread_idx; i < pn_prev_dirty; i += kNumSMs * kNumActiveDispatchThreads)
                 prev_sum_sq[i] = 0.0f;
         }
 
@@ -1089,7 +1094,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         if (sm_idx == 0) {
             // SM 0: clear expert send count and schedule task counters
             #pragma unroll
-            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
+            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumActiveDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
             if (warp_idx == 0 and cute::elect_one_sync()) {
                 workspace.get_l1_task_count_ptr()[0] = 0;
@@ -1110,7 +1115,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 }
             }
             __syncwarp();
-            for (uint32_t i = thread_idx; i < workspace.num_shared_l2_pool_blocks; i += kNumDispatchThreads)
+            for (uint32_t i = thread_idx; i < workspace.num_shared_l2_pool_blocks; i += kNumActiveDispatchThreads)
                 *workspace.get_shared_l2_full_count_ptr(i) = 0;
             __syncwarp();
             if (w6p3_armed_sm0 and warp_idx == 0) {
@@ -1139,10 +1144,10 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 expert_pool_block_offset = scheduler.get_pool_block_offset(i);
 
                 // Wait read count ready
-                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+                ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx);
 
                 // Clean expert token count, and add cumulative results
-                DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Not enough dispatch warps");
+                DG_STATIC_ASSERT(kNumActiveDispatchWarps >= 2, "Not enough dispatch warps");
                 if (warp_idx == 0) {
                     *workspace.get_expert_recv_count_sum_ptr(i) = 0;
                 } else if (warp_idx == 1) {
@@ -1152,12 +1157,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 }
 
                 // Clean per-rank token count
-                for (uint32_t j = thread_idx; j < kNumRanks; j += kNumDispatchThreads)
+                for (uint32_t j = thread_idx; j < kNumRanks; j += kNumActiveDispatchThreads)
                     *workspace.get_expert_recv_count_ptr(j, i) = 0;
                 __syncwarp();
 
                 // Clean L1 and L2 full stuffs and ring buffer counts
-                for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
+                for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumActiveDispatchThreads) {
                     *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                     *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                     *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
@@ -1169,13 +1174,177 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
 
         // Wait for all ranks to finish cleaning (single-rank fast path: kernel completion orders the next launch)
         if (not fast_dispatch)
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumActiveDispatchThreads,
                              kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
             workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+            [=]() { ptx::sync_aligned(kNumActiveDispatchThreads, kDispatchBarrierIdx); },
             /* Before the NVLink barrier, there is a grid sync */ true,
             /* At the end of kernel does not need to sync */ false
         );
+    } else if (warp_idx < kNumDispatchWarps) {
+        // Dedicated Warp-3 inline 1-bit CSF scale decoder (identical on both Leader and Peer CTAs;
+        // completely decoupled from Warp 5 B-TMA and Leader Warp 7 scheduler -> zero register spills).
+        cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
+        if constexpr (kUseCsfScales) {
+            DG_STATIC_ASSERT(BLOCK_N == 128 and BLOCK_K == 128, "Inline 1-bit CSF requires BLOCK_N=128 and BLOCK_K=128");
+            DG_STATIC_ASSERT(L1_SHAPE_K / BLOCK_K <= 64 and L2_SHAPE_K / BLOCK_K <= 64, "Inline 1-bit CSF requires <= 64 K-blocks");
+            const auto* const csf_desc = reinterpret_cast<const derpseek_host::CsfLayerDescriptor*>(
+                reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats)[2]);
+            const uint8_t*  const csf_l1_packets  = csf_desc->l1_packets;
+            const uint32_t* const csf_l1_overflow = csf_desc->l1_overflow;
+            const uint8_t*  const csf_l2_packets  = csf_desc->l2_packets;
+            const uint32_t* const csf_l2_overflow = csf_desc->l2_overflow;
+            const uint32_t lane = ptx::get_lane_idx();
+
+            auto arrive_csf_full = [&](uint32_t stg) {
+                if (is_leader_cta) {
+                    shared_storage.full_barriers[stg].arrive();
+                } else {
+                    shared_storage.full_barriers[stg].arrive(0u);
+                }
+            };
+
+            task_info_t ti;
+            while (scheduler.get_next_task(ti)) {
+                const uint32_t num_k_blocks = math::ceil_div(ti.shape_k, BLOCK_K);
+                if (ti.is_shared()) {
+                    for (uint32_t k_block_idx = 0u; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                        shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+                        if (cute::elect_one_sync())
+                            arrive_csf_full(stage_idx);
+                        __syncwarp();
+                    }
+                    continue;
+                }
+                const bool is_l1 = (ti.block_phase == sched::tiered::BlockPhase::Linear1);
+                const uint8_t*  const pkts_all = is_l1 ? csf_l1_packets  : csf_l2_packets;
+                const uint32_t* const ovf_all  = is_l1 ? csf_l1_overflow : csf_l2_overflow;
+                const uint32_t csf_n_tiles = ti.shape_n / 128u;
+                const uint32_t n_block_idx = ti.n_cluster_idx * 2u + (is_leader_cta ? 0u : 1u);
+                const uint32_t csf_ntile = ti.local_expert_idx * csf_n_tiles + n_block_idx;
+                const uint32_t hdr_off = 128u + num_k_blocks * 64u;
+                const uint32_t pkt_bytes = hdr_off + 16u + kCsfInlineExc * 4u;
+
+                // Coalesced read-only uint4 copy into SMEM (bypasses TMA FIFO; runs 100% concurrently with A-TMA & B-TMA!)
+                const uint4* const src_u4 = reinterpret_cast<const uint4*>(
+                    pkts_all + static_cast<uint64_t>(csf_ntile) * pkt_bytes);
+                uint4* const dst_u4 = reinterpret_cast<uint4*>(shared_storage.smem_csf_pkt);
+                const uint32_t num_u4 = pkt_bytes >> 4;
+                const uint4 v0 = (lane       < num_u4) ? __ldg(src_u4 + lane      ) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v1 = (lane +  32 < num_u4) ? __ldg(src_u4 + lane +  32) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v2 = (lane +  64 < num_u4) ? __ldg(src_u4 + lane +  64) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v3 = (lane +  96 < num_u4) ? __ldg(src_u4 + lane +  96) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v4 = (lane + 128 < num_u4) ? __ldg(src_u4 + lane + 128) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v5 = (lane + 160 < num_u4) ? __ldg(src_u4 + lane + 160) : make_uint4(0u, 0u, 0u, 0u);
+                if (lane       < num_u4) dst_u4[lane      ] = v0;
+                if (lane +  32 < num_u4) dst_u4[lane +  32] = v1;
+                if (lane +  64 < num_u4) dst_u4[lane +  64] = v2;
+                if (lane +  96 < num_u4) dst_u4[lane +  96] = v3;
+                if (lane + 128 < num_u4) dst_u4[lane + 128] = v4;
+                if (lane + 160 < num_u4) dst_u4[lane + 160] = v5;
+                #pragma unroll 1
+                for (uint32_t i = lane + 192u; i < num_u4; i += 32u) {
+                    dst_u4[i] = __ldg(src_u4 + i);
+                }
+                __syncwarp();
+
+                const uint32_t csf_base4 = reinterpret_cast<const uint32_t*>(shared_storage.smem_csf_pkt)[lane];
+                const uint32_t csf_base_b0 = ((csf_base4      ) & 0xFFu) * 0x01010101u;
+                const uint32_t csf_base_b1 = ((csf_base4 >>  8) & 0xFFu) * 0x01010101u;
+                const uint32_t csf_base_b2 = ((csf_base4 >> 16) & 0xFFu) * 0x01010101u;
+                const uint32_t csf_base_b3 = ((csf_base4 >> 24) & 0xFFu) * 0x01010101u;
+                const uint32_t* const hdr32 = reinterpret_cast<const uint32_t*>(shared_storage.smem_csf_pkt + hdr_off);
+                const uint64_t csf_exc_mask = static_cast<uint64_t>(hdr32[0]) | (static_cast<uint64_t>(hdr32[1]) << 32);
+                const uint32_t csf_exc_count = hdr32[2];
+                const uint32_t ovf_off = hdr32[3];
+                const uint16_t* const smem_csf_bits = reinterpret_cast<const uint16_t*>(shared_storage.smem_csf_pkt + 128u);
+                const uint32_t* const smem_csf_inline = hdr32 + 4u;
+                const uint32_t* const gmem_csf_ovf = ovf_all + ovf_off;
+
+                if (__builtin_expect(csf_exc_count <= kCsfInlineExc, 1)) {
+                    const uint32_t exc_r0 = (lane       < csf_exc_count) ? smem_csf_inline[lane      ] : 0xFF000000u;
+                    const uint32_t exc_r1 = (lane + 32u < csf_exc_count) ? smem_csf_inline[lane + 32u] : 0xFF000000u;
+                    auto decode_one = [&](uint32_t kb, uint32_t stg) {
+                        const uint32_t bits16 = static_cast<uint32_t>(smem_csf_bits[kb * 32u + lane]);
+                        const uint32_t p0 = csf_base_b0 + ((((bits16      ) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        const uint32_t p1 = csf_base_b1 + ((((bits16 >>  4) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        const uint32_t p2 = csf_base_b2 + ((((bits16 >>  8) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        const uint32_t p3 = csf_base_b3 + ((((bits16 >> 12) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        uint32_t* const sfb_u32 = shared_storage.smem_sfb[stg];
+                        *reinterpret_cast<uint4*>(sfb_u32 + lane * 4u) = make_uint4(p0, p1, p2, p3);
+                        if ((csf_exc_mask >> kb) & 1ull) {
+                            __syncwarp();
+                            uint8_t* const sfb_u8 = reinterpret_cast<uint8_t*>(sfb_u32);
+                            if ((exc_r0 >> 24) == kb) sfb_u8[exc_r0 & 0x1FFu] = static_cast<uint8_t>((exc_r0 >> 16) & 0xFFu);
+                            if ((exc_r1 >> 24) == kb) sfb_u8[exc_r1 & 0x1FFu] = static_cast<uint8_t>((exc_r1 >> 16) & 0xFFu);
+                        }
+                    };
+                    uint32_t k_block_idx = 0u;
+                    #pragma unroll 1
+                    for (; k_block_idx + 1u < num_k_blocks; ) {
+                        const uint32_t kb0 = k_block_idx, stg0 = stage_idx;
+                        shared_storage.empty_barriers[stg0].wait(phase ^ 1);
+                        decode_one(kb0, stg0);
+                        advance_pipeline(k_block_idx);
+
+                        const uint32_t kb1 = k_block_idx, stg1 = stage_idx;
+                        shared_storage.empty_barriers[stg1].wait(phase ^ 1);
+                        decode_one(kb1, stg1);
+                        advance_pipeline(k_block_idx);
+
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        __syncwarp();
+                        if (cute::elect_one_sync()) {
+                            arrive_csf_full(stg0);
+                            arrive_csf_full(stg1);
+                        }
+                        __syncwarp();
+                    }
+                    if (k_block_idx < num_k_blocks) {
+                        const uint32_t stg_tail = stage_idx;
+                        shared_storage.empty_barriers[stg_tail].wait(phase ^ 1);
+                        decode_one(k_block_idx, stg_tail);
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        __syncwarp();
+                        if (cute::elect_one_sync())
+                            arrive_csf_full(stg_tail);
+                        __syncwarp();
+                        advance_pipeline(k_block_idx);
+                    }
+                } else {
+                    const uint32_t ovf_in_smem = cute::min(csf_exc_count - kCsfInlineExc, kCsfMaxSmemOvf);
+                    const uint32_t ovf_u4 = (ovf_in_smem + 3u) >> 2;
+                    const uint4* const ovf_src = reinterpret_cast<const uint4*>(gmem_csf_ovf);
+                    uint4* const ovf_dst = reinterpret_cast<uint4*>(shared_storage.smem_csf_ovf);
+                    if (lane      < ovf_u4) ovf_dst[lane     ] = __ldg(ovf_src + lane     );
+                    if (lane + 32 < ovf_u4) ovf_dst[lane + 32] = __ldg(ovf_src + lane + 32);
+                    __syncwarp();
+                    uint32_t csf_exc_pos = 0u;
+                    #pragma unroll 1
+                    for (uint32_t k_block_idx = 0u; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                        shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+                        const uint32_t bits16 = static_cast<uint32_t>(smem_csf_bits[k_block_idx * 32u + lane]);
+                        const uint32_t p0 = csf_base_b0 + ((((bits16      ) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        const uint32_t p1 = csf_base_b1 + ((((bits16 >>  4) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        const uint32_t p2 = csf_base_b2 + ((((bits16 >>  8) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        const uint32_t p3 = csf_base_b3 + ((((bits16 >> 12) & 0xFu) * 0x00204081u) & 0x01010101u);
+                        uint32_t* const sfb_u32 = shared_storage.smem_sfb[stage_idx];
+                        *reinterpret_cast<uint4*>(sfb_u32 + lane * 4u) = make_uint4(p0, p1, p2, p3);
+                        if ((csf_exc_mask >> k_block_idx) & 1ull) {
+                            __syncwarp();
+                            csf_exc_pos = derpseek_host::csf_patch_exceptions_slow(
+                                reinterpret_cast<uint8_t*>(sfb_u32), smem_csf_inline, shared_storage.smem_csf_ovf, gmem_csf_ovf,
+                                csf_exc_pos, csf_exc_count, k_block_idx, lane);
+                        }
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        __syncwarp();
+                        if (cute::elect_one_sync())
+                            arrive_csf_full(stage_idx);
+                        __syncwarp();
+                    }
+                }
+            }
+        }
     } else if (warp_idx == kNumDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -1403,18 +1572,6 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 __syncwarp();
             }
         }
-        const uint8_t*  csf_l1_packets  = nullptr;
-        const uint32_t* csf_l1_overflow = nullptr;
-        const uint8_t*  csf_l2_packets  = nullptr;
-        const uint32_t* csf_l2_overflow = nullptr;
-        if constexpr (kUseCsfScales) {
-            const auto* const csf_desc = reinterpret_cast<const derpseek_host::CsfLayerDescriptor*>(
-                reinterpret_cast<const uint64_t*>(cumulative_local_expert_recv_stats)[2]);
-            csf_l1_packets  = csf_desc->l1_packets;
-            csf_l1_overflow = csf_desc->l1_overflow;
-            csf_l2_packets  = csf_desc->l2_packets;
-            csf_l2_overflow = csf_desc->l2_overflow;
-        }
         task_info_t task_info;
         bool drp_slot_map_ready = false;
         while (scheduler.get_next_task(task_info)) {
@@ -1457,227 +1614,32 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
 
             if constexpr (kUseCsfScales) {
                 if (not task_info.is_shared()) {
-                    DG_STATIC_ASSERT(BLOCK_N == 128 and BLOCK_K == 128, "Inline 1-bit CSF requires BLOCK_N=128 and BLOCK_K=128");
-                    DG_STATIC_ASSERT(L1_SHAPE_K / BLOCK_K <= 64 and L2_SHAPE_K / BLOCK_K <= 64, "Inline 1-bit CSF requires <= 64 K-blocks");
-                    const uint32_t lane = ptx::get_lane_idx();
-                    const bool is_l1 = (task_info.block_phase == sched::tiered::BlockPhase::Linear1);
-                    const uint8_t*  const pkts_all = is_l1 ? csf_l1_packets  : csf_l2_packets;
-                    const uint32_t* const ovf_all  = is_l1 ? csf_l1_overflow : csf_l2_overflow;
-                    const uint32_t csf_n_tiles = shape_n / 128u;
-                    const uint32_t csf_ntile = task_info.local_expert_idx * csf_n_tiles + n_block_idx;
-                    const uint32_t hdr_off = 128u + num_k_blocks * 64u;
-                    const uint32_t pkt_bytes = hdr_off + 16u + kCsfInlineExc * 4u;
-                    const uint32_t n_idx_row = drp_expert_idx * shape_n + n_block_idx * BLOCK_N;
-                    const uint32_t tile_base = (drp_expert_idx * csf_n_tiles + n_block_idx) * num_k_blocks;
+                    // Warp 5 is dedicated purely to weight TMA loads; Warp 7 decodes 1-bit CSF scales
+                    // into smem_sfb concurrently on both CTAs and arrives independently on full_barriers.
                     constexpr uint32_t kNumWeightBytes = sizeof(SharedStorage::smem_b[0]) * 2 /
                         (kIsWeightFP8 ? 1 : 2);
-                    // Overlap K-block 0 TMA weight load with the 4.5 KiB CSF packet load into SMEM.
-                    // full_barriers[stage_idx].arrive_and_expect_tx is issued after smem_sfb[stage_idx]
-                    // is decoded and fenced; TMA may complete into smem_b[stage_idx] concurrently.
-                    if (num_k_blocks > 0u) {
+                    const uint32_t n_idx_row = drp_expert_idx * shape_n + n_block_idx * BLOCK_N;
+                    const uint32_t tile_base = (drp_expert_idx * (shape_n / BLOCK_N) + n_block_idx) * num_k_blocks;
+                    for (uint32_t k_block_idx = 0u; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                         shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
                         if (cute::elect_one_sync()) {
-                            const uint32_t wk0 = 0u;
-                            const uint32_t wn0 = kTiledWeights ? (tile_base * BLOCK_N) : n_idx_row;
+                            const uint32_t wk = kTiledWeights ? 0u : (k_block_idx * BLOCK_K);
+                            const uint32_t wn = kTiledWeights ? ((tile_base + k_block_idx) * BLOCK_N) : n_idx_row;
                             if (fast_dispatch) {
                                 constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
                                 tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, false, kEvictFirst>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], wk0, wn0, 2);
+                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], wk, wn, 2);
                             } else {
                                 tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], wk0, wn0, 2);
-                            }
-                        }
-                    }
-                    // Parallel warp-coalesced uint4 copy of entire N-tile CSF packet into SMEM (bypasses TMA FIFO queue!).
-                    const uint4* const src_u4 = reinterpret_cast<const uint4*>(
-                        pkts_all + static_cast<uint64_t>(csf_ntile) * pkt_bytes);
-                    uint4* const dst_u4 = reinterpret_cast<uint4*>(shared_storage.smem_csf_pkt);
-                    const uint32_t num_u4 = pkt_bytes >> 4;
-                    const uint4 v0 = (lane       < num_u4) ? src_u4[lane      ] : make_uint4(0u, 0u, 0u, 0u);
-                    const uint4 v1 = (lane +  32 < num_u4) ? src_u4[lane +  32] : make_uint4(0u, 0u, 0u, 0u);
-                    const uint4 v2 = (lane +  64 < num_u4) ? src_u4[lane +  64] : make_uint4(0u, 0u, 0u, 0u);
-                    const uint4 v3 = (lane +  96 < num_u4) ? src_u4[lane +  96] : make_uint4(0u, 0u, 0u, 0u);
-                    const uint4 v4 = (lane + 128 < num_u4) ? src_u4[lane + 128] : make_uint4(0u, 0u, 0u, 0u);
-                    const uint4 v5 = (lane + 160 < num_u4) ? src_u4[lane + 160] : make_uint4(0u, 0u, 0u, 0u);
-                    if (lane       < num_u4) dst_u4[lane      ] = v0;
-                    if (lane +  32 < num_u4) dst_u4[lane +  32] = v1;
-                    if (lane +  64 < num_u4) dst_u4[lane +  64] = v2;
-                    if (lane +  96 < num_u4) dst_u4[lane +  96] = v3;
-                    if (lane + 128 < num_u4) dst_u4[lane + 128] = v4;
-                    if (lane + 160 < num_u4) dst_u4[lane + 160] = v5;
-                    #pragma unroll 1
-                    for (uint32_t i = lane + 192u; i < num_u4; i += 32u) {
-                        dst_u4[i] = src_u4[i];
-                    }
-                    __syncwarp();
-                    const uint32_t csf_base4 = reinterpret_cast<const uint32_t*>(shared_storage.smem_csf_pkt)[lane];
-                    const uint32_t csf_base_b0 = ((csf_base4      ) & 0xFFu) * 0x01010101u;
-                    const uint32_t csf_base_b1 = ((csf_base4 >>  8) & 0xFFu) * 0x01010101u;
-                    const uint32_t csf_base_b2 = ((csf_base4 >> 16) & 0xFFu) * 0x01010101u;
-                    const uint32_t csf_base_b3 = ((csf_base4 >> 24) & 0xFFu) * 0x01010101u;
-                    const uint32_t* const hdr32 = reinterpret_cast<const uint32_t*>(shared_storage.smem_csf_pkt + hdr_off);
-                    const uint64_t csf_exc_mask = static_cast<uint64_t>(hdr32[0]) | (static_cast<uint64_t>(hdr32[1]) << 32);
-                    const uint32_t csf_exc_count = hdr32[2];
-                    const uint32_t ovf_off = hdr32[3];
-                    const uint16_t* const smem_csf_bits = reinterpret_cast<const uint16_t*>(shared_storage.smem_csf_pkt + 128u);
-                    const uint32_t* const smem_csf_inline = hdr32 + 4u;
-                    const uint32_t* const gmem_csf_ovf = ovf_all + ovf_off;
-                    uint32_t csf_exc_pos = 0u;
-
-                    if (csf_exc_count <= kCsfInlineExc) {
-                        // Fast path (99.2% of L1 tiles, 100.0% of L2 tiles): pure SMEM, batch 2 K-blocks per fence!
-                        // Safe for any kNumStages >= 2: empty_barriers[stage1] depends on (k+1 - kNumStages) < k.
-                        auto decode_one = [&](uint32_t kb, uint32_t stg) {
-                            const uint32_t bits16 = static_cast<uint32_t>(smem_csf_bits[kb * 32u + lane]);
-                            const uint32_t p0 = csf_base_b0 + ((((bits16      ) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            const uint32_t p1 = csf_base_b1 + ((((bits16 >>  4) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            const uint32_t p2 = csf_base_b2 + ((((bits16 >>  8) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            const uint32_t p3 = csf_base_b3 + ((((bits16 >> 12) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            uint32_t* const sfb_u32 = shared_storage.smem_sfb[stg];
-                            *reinterpret_cast<uint4*>(sfb_u32 + lane * 4u) = make_uint4(p0, p1, p2, p3);
-                            if ((csf_exc_mask >> kb) & 1ull) {
-                                __syncwarp();
-                                uint8_t* const sfb_u8 = reinterpret_cast<uint8_t*>(sfb_u32);
-                                const uint32_t idx = csf_exc_pos + lane;
-                                const uint32_t rec = (idx < csf_exc_count) ? smem_csf_inline[idx] : 0xFF000000u;
-                                const bool hit = ((rec >> 24) == kb);
-                                const uint32_t mask = __ballot_sync(0xffffffffu, hit);
-                                if (hit)
-                                    sfb_u8[rec & 0x1FFu] = static_cast<uint8_t>((rec >> 16) & 0xFFu);
-                                csf_exc_pos += __popc(mask);
-                                if (mask == 0xffffffffu) {
-                                    const uint32_t idx2 = csf_exc_pos + lane;
-                                    const uint32_t rec2 = (idx2 < csf_exc_count) ? smem_csf_inline[idx2] : 0xFF000000u;
-                                    const bool hit2 = ((rec2 >> 24) == kb);
-                                    const uint32_t mask2 = __ballot_sync(0xffffffffu, hit2);
-                                    if (hit2)
-                                        sfb_u8[rec2 & 0x1FFu] = static_cast<uint8_t>((rec2 >> 16) & 0xFFu);
-                                    csf_exc_pos += __popc(mask2);
-                                }
-                            }
-                        };
-                        auto issue_b = [&](uint32_t kb, uint32_t stg, bool ef) {
-                            const uint32_t wk = kTiledWeights ? 0u : (kb * BLOCK_K);
-                            const uint32_t wn = kTiledWeights ? ((tile_base + kb) * BLOCK_N) : n_idx_row;
-                            if (ef) {
-                                constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
-                                tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, false, kEvictFirst>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stg], shared_storage.smem_b[stg], wk, wn, 2);
-                            } else {
-                                tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stg], shared_storage.smem_b[stg], wk, wn, 2);
+                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], wk, wn, 2);
                             }
                             if (is_leader_cta) {
-                                shared_storage.full_barriers[stg].arrive_and_expect_tx(kNumWeightBytes);
+                                shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(kNumWeightBytes);
                             } else {
-                                shared_storage.full_barriers[stg].arrive(0u);
+                                shared_storage.full_barriers[stage_idx].arrive(0u);
                             }
-                        };
-                        uint32_t k_block_idx = 0u;
-                        #pragma unroll 2
-                        for (; k_block_idx + 1u < num_k_blocks; ) {
-                            const uint32_t kb0 = k_block_idx;
-                            const uint32_t stg0 = stage_idx;
-                            if (kb0 != 0u)
-                                shared_storage.empty_barriers[stg0].wait(phase ^ 1);
-                            decode_one(kb0, stg0);
-                            advance_pipeline(k_block_idx);
-
-                            const uint32_t kb1 = k_block_idx;
-                            const uint32_t stg1 = stage_idx;
-                            shared_storage.empty_barriers[stg1].wait(phase ^ 1);
-                            decode_one(kb1, stg1);
-                            advance_pipeline(k_block_idx);
-
-                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                            __syncwarp();
-                            if (cute::elect_one_sync()) {
-                                if (kb0 == 0u) {
-                                    if (is_leader_cta) {
-                                        shared_storage.full_barriers[stg0].arrive_and_expect_tx(kNumWeightBytes);
-                                    } else {
-                                        shared_storage.full_barriers[stg0].arrive(0u);
-                                    }
-                                } else {
-                                    issue_b(kb0, stg0, fast_dispatch);
-                                }
-                                issue_b(kb1, stg1, fast_dispatch);
-                            }
-                            __syncwarp();
                         }
-                        if (k_block_idx < num_k_blocks) {
-                            if (k_block_idx != 0u)
-                                shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
-                            decode_one(k_block_idx, stage_idx);
-                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                            __syncwarp();
-                            if (cute::elect_one_sync()) {
-                                if (k_block_idx == 0u) {
-                                    if (is_leader_cta) {
-                                        shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(kNumWeightBytes);
-                                    } else {
-                                        shared_storage.full_barriers[stage_idx].arrive(0u);
-                                    }
-                                } else {
-                                    issue_b(k_block_idx, stage_idx, fast_dispatch);
-                                }
-                            }
-                            __syncwarp();
-                            advance_pipeline(k_block_idx);
-                        }
-                    } else {
-                        // Rare <0.8% overflow tiles (>64 exceptions): load up to 256 overflow records into SMEM.
-                        const uint32_t ovf_in_smem = cute::min(csf_exc_count - kCsfInlineExc, kCsfMaxSmemOvf);
-                        const uint32_t ovf_u4 = (ovf_in_smem + 3u) >> 2;
-                        const uint4* const ovf_src = reinterpret_cast<const uint4*>(gmem_csf_ovf);
-                        uint4* const ovf_dst = reinterpret_cast<uint4*>(shared_storage.smem_csf_ovf);
-                        const uint4 o0 = (lane      < ovf_u4) ? ovf_src[lane     ] : make_uint4(0u, 0u, 0u, 0u);
-                        const uint4 o1 = (lane + 32 < ovf_u4) ? ovf_src[lane + 32] : make_uint4(0u, 0u, 0u, 0u);
-                        if (lane      < ovf_u4) ovf_dst[lane     ] = o0;
-                        if (lane + 32 < ovf_u4) ovf_dst[lane + 32] = o1;
                         __syncwarp();
-                        #pragma unroll 1
-                        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                            if (k_block_idx != 0u)
-                                shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
-                            const uint32_t k_idx = k_block_idx * BLOCK_K;
-                            const uint32_t bits16 = static_cast<uint32_t>(smem_csf_bits[k_block_idx * 32u + lane]);
-                            const uint32_t p0 = csf_base_b0 + ((((bits16      ) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            const uint32_t p1 = csf_base_b1 + ((((bits16 >>  4) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            const uint32_t p2 = csf_base_b2 + ((((bits16 >>  8) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            const uint32_t p3 = csf_base_b3 + ((((bits16 >> 12) & 0xFu) * 0x00204081u) & 0x01010101u);
-                            uint32_t* const sfb_u32 = shared_storage.smem_sfb[stage_idx];
-                            *reinterpret_cast<uint4*>(sfb_u32 + lane * 4u) = make_uint4(p0, p1, p2, p3);
-                            if ((csf_exc_mask >> k_block_idx) & 1ull) {
-                                __syncwarp();
-                                csf_exc_pos = derpseek_host::csf_patch_exceptions_slow(
-                                    reinterpret_cast<uint8_t*>(sfb_u32), smem_csf_inline, shared_storage.smem_csf_ovf, gmem_csf_ovf,
-                                    csf_exc_pos, csf_exc_count, k_block_idx, lane);
-                            }
-                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                            __syncwarp();
-                            if (cute::elect_one_sync()) {
-                                if (k_block_idx != 0u) {
-                                    const uint32_t wk = kTiledWeights ? 0u : k_idx;
-                                    const uint32_t wn = kTiledWeights ? ((tile_base + k_block_idx) * BLOCK_N) : n_idx_row;
-                                    if (fast_dispatch) {
-                                        constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
-                                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t, false, kEvictFirst>(
-                                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], wk, wn, 2);
-                                    } else {
-                                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t>(
-                                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], wk, wn, 2);
-                                    }
-                                }
-                                if (is_leader_cta) {
-                                    shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(kNumWeightBytes);
-                                } else {
-                                    shared_storage.full_barriers[stage_idx].arrive(0u);
-                                }
-                            }
-                            __syncwarp();
-                        }
                     }
                     continue;
                 }
@@ -1710,7 +1672,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
                     } else if (fast_dispatch) {
-                        // dsv41 H6: decode-sized call (T <= 64): each routed weight / SF tile is read once per launch,
+                        // Decode/verify calls (T <= 256): each routed weight / SF tile is read once per launch,
                         // so its L2 lines are evict-first and do not displace the reused data (tokens, SFA, L1 outputs,
                         // combine rows), as DeepGEMM 2.8's nvfp4 MegaMoE does for decode-shaped calls
                         constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
@@ -1924,7 +1886,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         DG_STATIC_ASSERT(BLOCK_N == 128, "Invalid block N");
 
         // Ensure the epilogue barrier cannot run with the pull barrier
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        ptx::sync_unaligned(kNumActiveDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Persistently schedule over blocks
         uint32_t current_iter_idx = 0;
@@ -2649,8 +2611,10 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
         );
 
         // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
-            ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
+        if constexpr (kNumRanks > 1) {
+            if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+                ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
+        }
 
         // W6 peer3 fold done hint: tell this SM's polling dispatch lane that the epilogue has arrived
         const bool w6p3_hint = w6p3_armed and w6p3_ctl->hint != 0;
@@ -2658,7 +2622,7 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             *reinterpret_cast<volatile uint64_t*>(w6p3_smem) = ptx::get_grid_idx();
 
         // Barrier with dispatch warps, so that they can do clean workspace
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        ptx::sync_unaligned(kNumActiveDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
         const uint32_t w6p3_seen = w6p3_hint ? reinterpret_cast<volatile uint32_t*>(w6p3_smem)[2] : 0u;
 
         // W6 v11: self-clear skip_combine (every CTA read it before the grid sync) and export the slot layout
@@ -2709,10 +2673,12 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                 constexpr uint32_t kNumSteps = kNumHiddenBytes / kNumStepBytes;
                 constexpr uint32_t kUnroll = 2;
                 DG_STATIC_ASSERT(kNumHiddenBytes % (kNumStepBytes * kUnroll) == 0, "Invalid fast combine step");
-                if (not w6c11_skip) {
-                    const auto ready_ptr = workspace.get_combine_ready_grid_idx_ptr(0);
-                    comm::wait_until([&]() { return __all_sync(0xffffffff, ptx::ld_acq_sys(ready_ptr) == grid_idx); },
-                                     [&]() { printf("DeepGEMM combine peers timeout: rank=%u\n", sym_buffer.rank_idx); });
+                if constexpr (kNumRanks > 1) {
+                    if (not w6c11_skip) {
+                        const auto ready_ptr = workspace.get_combine_ready_grid_idx_ptr(0);
+                        comm::wait_until([&]() { return __all_sync(0xffffffff, ptx::ld_acq_sys(ready_ptr) == grid_idx); },
+                                         [&]() { printf("DeepGEMM combine peers timeout: rank=%u\n", sym_buffer.rank_idx); });
+                    }
                 }
                 for (uint32_t token_idx = epilogue_warp_idx * kNumSMs + sm_idx; not w6c11_skip and token_idx < num_tokens;
                      token_idx += kNumSMs * kNumEpilogueWarps) {
@@ -2811,11 +2777,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
                     static_cast<int>(buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]) :
                     (kNumSharedExperts > 0 and lane_idx == kNumTopk ? static_cast<int>(kNumTopk) : -1);
                 const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
-                const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
-                const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
-                    is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
-                comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
-                                 [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+                if constexpr (kNumRanks > 1) {
+                    const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
+                    const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
+                        is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
+                    comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
+                                     [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+                }
                 float slot_inv_rms = 1.0f;
                 float slot_weight = 1.0f;
                 if constexpr (kWithPostExpertNorm) {
@@ -2896,11 +2864,13 @@ sm100_fp8_fp4_mega_moe_tiered_impl(void* y,
             const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
 
             // Wait for the ranks of the selected experts to finish their L2 writes
-            const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
-            const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
-                is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
-            comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
-                             [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+            if constexpr (kNumRanks > 1) {
+                const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
+                const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
+                    is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
+                comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
+                                 [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+            }
 
             const uint32_t chunk_byte_offset = chunk_idx * kNumChunkBytes;
 
